@@ -49,6 +49,7 @@ set(AVSLAM_CORE_SOURCES
     src/system/ResourceController.cpp
     src/terrestrial/TerrestrialStationManager.cpp
     src/sensors/HardwareRegistry.cpp
+    src/backend/ControlPointManager.cpp
 )
 
 add_library(avslam_core STATIC ${AVSLAM_CORE_SOURCES})

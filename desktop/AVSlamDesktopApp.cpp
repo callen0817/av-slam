@@ -192,6 +192,11 @@ int main(int argc, char** argv) {
     bool show_calib_window = false;
     bool show_export_modal = false;
     bool show_hardware_window = controller.hasPendingHardwareOptimization();
+    bool show_gcp_window = false;
+    bool gcp_pick_mode = false;
+    char gcp_csv_path[256] = "civil_control.csv";
+    char tie_scan_dir[256] = "";
+    std::string gcp_status;
     bool cslam_guest_mode = false;
     std::string cslam_join_status;
 
@@ -217,6 +222,37 @@ int main(int argc, char** argv) {
             double mx, my;
             glfwGetCursorPos(window, &mx, &my);
             if (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS) {
+                bool shift_held = (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
+                                   glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS);
+                if (!dragging_orbit && (gcp_pick_mode || shift_held) && !in_project_lobby) {
+                    // Cast 3D picking ray from OrbitCamera through mouse pixel to virtually stake a Control Point!
+                    int win_w = 1280, win_h = 720;
+                    glfwGetWindowSize(window, &win_w, &win_h);
+                    double ndc_x = (2.0 * mx / std::max(1, win_w)) - 1.0;
+                    double ndc_y = 1.0 - (2.0 * my / std::max(1, win_h));
+                    double asp = static_cast<double>(win_w) / std::max(1, win_h);
+                    double tan_half = std::tan(30.0 * kPi / 180.0);
+
+                    avscan::math::Vec3d eye(
+                        cam.target[0] + cam.distance * std::cos(cam.pitch_rad) * std::cos(cam.yaw_rad),
+                        cam.target[1] + cam.distance * std::cos(cam.pitch_rad) * std::sin(cam.yaw_rad),
+                        cam.target[2] + cam.distance * std::sin(cam.pitch_rad));
+                    avscan::math::Vec3d fwd(cam.target[0] - eye.x, cam.target[1] - eye.y, cam.target[2] - eye.z);
+                    fwd = fwd * (1.0 / std::max(1e-6, fwd.norm()));
+                    avscan::math::Vec3d right = fwd.cross(avscan::math::Vec3d(0, 0, 1));
+                    right = right * (1.0 / std::max(1e-6, right.norm()));
+                    avscan::math::Vec3d up = right.cross(fwd);
+                    avscan::math::Vec3d rdir = fwd + right * (ndc_x * asp * tan_half) + up * (ndc_y * tan_half);
+                    rdir = rdir * (1.0 / std::max(1e-6, rdir.norm()));
+
+                    if (controller.pickControlPointFromRay(eye, rdir)) {
+                        gcp_status = "Staked new Control Point at refined target center!";
+                        gcp_pick_mode = false;
+                        show_gcp_window = true;
+                    } else {
+                        gcp_status = "No point cloud surface near click — zoom closer & Shift+Click.";
+                    }
+                }
                 if (dragging_orbit) {
                     cam.yaw_rad -= static_cast<float>(mx - last_mouse_x) * 0.006f;
                     cam.pitch_rad = std::clamp(cam.pitch_rad + static_cast<float>(my - last_mouse_y) * 0.006f, -1.50f, 1.50f);
@@ -321,6 +357,28 @@ int main(int argc, char** argv) {
             glLineWidth(1.0f);
         }
 
+        // Render 3D Survey Control Point Crosshairs (Gold = verified, Cyan = auto-detected unverified)
+        {
+            auto cps = controller.controlPoints();
+            if (!cps.empty()) {
+                glLineWidth(2.5f);
+                glBegin(GL_LINES);
+                for (const auto& cp : cps) {
+                    if (cp.verified_by_user) glColor3f(0.95f, 0.80f, 0.25f);
+                    else glColor3f(0.22f, 0.90f, 0.98f);
+                    float x = static_cast<float>(cp.measured_scan_pos_m.x);
+                    float y = static_cast<float>(cp.measured_scan_pos_m.y);
+                    float z = static_cast<float>(cp.measured_scan_pos_m.z);
+                    float r = 0.14f;
+                    glVertex3f(x - r, y, z); glVertex3f(x + r, y, z);
+                    glVertex3f(x, y - r, z); glVertex3f(x, y + r, z);
+                    glVertex3f(x, y, z - r); glVertex3f(x, y, z + r);
+                }
+                glEnd();
+                glLineWidth(1.0f);
+            }
+        }
+
         // Start ImGui HUD Frame
         ImGui_ImplOpenGL2_NewFrame();
         ImGui_ImplGlfw_NewFrame();
@@ -357,6 +415,12 @@ int main(int argc, char** argv) {
                 }
             }
             if (ImGui::Button("Calibrate")) show_calib_window = !show_calib_window;
+            {
+                auto gcp_cnt = controller.controlPoints().size();
+                char gcp_btn[48];
+                std::snprintf(gcp_btn, sizeof(gcp_btn), "Control Pts (%zu)", gcp_cnt);
+                if (ImGui::Button(gcp_btn)) show_gcp_window = !show_gcp_window;
+            }
 
             if (ImGui::BeginMenu("Sensor Profile")) {
                 auto uprofiles = avscan::sensors::UniversalRigCatalog::allProfiles();
@@ -843,6 +907,85 @@ int main(int argc, char** argv) {
                 }
                 ImGui::Separator();
                 ImGui::PopID();
+            }
+            ImGui::End();
+        }
+
+        // Survey Control Points (GCPs & Multi-Scan Tie Points) Window
+        if (show_gcp_window) {
+            ImGui::Begin("Survey Control Points (GCPs & Multi-Scan Tie Points)", &show_gcp_window, ImGuiWindowFlags_AlwaysAutoResize);
+            ImGui::TextWrapped("Stake survey markers automatically or in post (Shift+Click any target in 3D). "
+                               "Add Civil (E,N,Z) to georeference, OR use matching Unique IDs alone to align multiple scans.");
+            ImGui::Spacing();
+            if (ImGui::Button("Auto-Detect Targets")) {
+                size_t n = controller.autoDetectControlPoints();
+                gcp_status = "Auto-detected " + std::to_string(n) + " planar target candidate(s) — verify below.";
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(gcp_pick_mode ? "Click Target in 3D NOW..." : "Pick Target in 3D (Shift+Click)")) {
+                gcp_pick_mode = !gcp_pick_mode;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Save control_points.csv")) {
+                gcp_status = controller.saveControlPoints() ? "Saved control_points.csv!" : "Save failed.";
+            }
+            if (!gcp_status.empty()) {
+                ImGui::TextColored(ImVec4(0.29f, 0.87f, 0.50f, 1.0f), "%s", gcp_status.c_str());
+            }
+            ImGui::Separator();
+
+            auto cps = controller.controlPoints();
+            for (size_t i = 0; i < cps.size(); ++i) {
+                auto cp = cps[i];
+                bool changed = false;
+                ImGui::PushID(static_cast<int>(i));
+                char id_buf[32]{};
+                std::strncpy(id_buf, cp.unique_id.c_str(), sizeof(id_buf) - 1);
+                ImGui::SetNextItemWidth(90);
+                if (ImGui::InputText("ID", id_buf, sizeof(id_buf))) { cp.unique_id = id_buf; changed = true; }
+                ImGui::SameLine();
+                if (ImGui::Checkbox("Verified", &cp.verified_by_user)) changed = true;
+                ImGui::SameLine();
+                if (ImGui::Checkbox("Civil Coords", &cp.has_civil_coords)) changed = true;
+                ImGui::SameLine();
+                ImGui::TextDisabled("Scan:[%.3f, %.3f, %.3f] (%s)",
+                                    cp.measured_scan_pos_m.x, cp.measured_scan_pos_m.y, cp.measured_scan_pos_m.z, cp.source.c_str());
+                ImGui::SameLine();
+                if (ImGui::Button("X")) { controller.removeControlPoint(i); ImGui::PopID(); break; }
+
+                if (cp.has_civil_coords) {
+                    double civ[3] = {cp.civil_target_pos_m.x, cp.civil_target_pos_m.y, cp.civil_target_pos_m.z};
+                    ImGui::SetNextItemWidth(260);
+                    if (ImGui::InputScalarN("Civil E/N/Z (m)", ImGuiDataType_Double, civ, 3, nullptr, nullptr, "%.4f")) {
+                        cp.civil_target_pos_m = {civ[0], civ[1], civ[2]};
+                        changed = true;
+                    }
+                    if (cp.residual_error_m > 0.0) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(0.22f, 0.74f, 0.97f, 1.0f), "Err: %.1f mm", cp.residual_error_m * 1000.0);
+                    }
+                }
+                if (changed) controller.updateControlPoint(i, cp);
+                ImGui::PopID();
+            }
+
+            ImGui::Separator();
+            ImGui::InputText("Civil CSV (id,e,n,z)", gcp_csv_path, sizeof(gcp_csv_path));
+            ImGui::SameLine();
+            if (ImGui::Button("Import CSV")) {
+                size_t m = controller.importCivilControlCsv(gcp_csv_path);
+                gcp_status = "Matched " + std::to_string(m) + " control point(s) from CSV.";
+            }
+            if (ImGui::Button("Align Scan to Civil Coordinates (3+ Verified GCPs)", ImVec2(340, 30))) {
+                auto r = controller.alignActiveScanToCivilCoordinates();
+                gcp_status = r.message;
+            }
+            ImGui::Separator();
+            ImGui::InputText("Other Scan Dir (Tie IDs)", tie_scan_dir, sizeof(tie_scan_dir));
+            ImGui::SameLine();
+            if (ImGui::Button("Check Tie-Point Align")) {
+                auto r = controller.alignOtherScanByTiePoints(tie_scan_dir);
+                gcp_status = r.message;
             }
             ImGui::End();
         }

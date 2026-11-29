@@ -95,7 +95,31 @@ void HardwareRegistry::populateBuiltInCatalog() {
         entries_.push_back(e);
     }
 
-    // 4. Stereolabs ZED 2 / 2i / Mini / X
+    // 4. VITURE Luma Ultra XR Glasses (RGB + Stereo Tracking Depth + 775Hz IMU)
+    {
+        HardwareRegistryEntry e;
+        e.device_id = "viture_luma_ultra";
+        e.display_name = "VITURE Luma Ultra XR Glasses (1080p RGB + Stereo Depth + 775Hz IMU)";
+        e.vendor = "VITURE";
+        e.vid_pid_prefixes = {"35CA:1104", "35CA:1101", "35CA:"};
+        e.capabilities = slam::SENSOR_DEPTH_CAMERA | slam::SENSOR_RGB_CAMERA | slam::SENSOR_IMU;
+        e.recommended_profile_id = "viture_luma_ultra_xr";
+        e.sdk_name = "VITURE Carina XR SDK";
+        e.sdk_license = "Vendor SDK (Dynamic Isolated Load)";
+        e.sdk_download_url_win64 = "https://github.com/VITURE/VITURE-XR-SDK/releases/latest";
+        e.sdk_download_url_linux_x64 = "https://github.com/VITURE/VITURE-XR-SDK/releases/latest";
+        e.sdk_download_url_linux_arm64 = "https://github.com/VITURE/VITURE-XR-SDK/releases/latest";
+#ifdef _WIN32
+        e.runtime_marker_file = "viture_glasses.dll";
+#else
+        e.runtime_marker_file = "libglasses.so";
+#endif
+        e.optimization_summary = "Enables 775Hz hardware IMU + 6-DOF Carina VIO + stereo metric depth (UVC RGB works offline)";
+        e.built_in_native = false;
+        entries_.push_back(e);
+    }
+
+    // 5. Stereolabs ZED 2 / 2i / Mini / X
     {
         HardwareRegistryEntry e;
         e.device_id = "stereolabs_zed";

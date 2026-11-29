@@ -5,6 +5,7 @@
 #include "DesktopHardwareManager.hpp"
 #include "DesktopImuCapture.hpp"
 #include "DesktopInertialSenseCapture.hpp"
+#include "avscan/backend/ControlPointManager.hpp"
 #include "avscan/backend/GicpVerifier.hpp"
 #include "avscan/backend/PoseGraphOptimizer.hpp"
 #include "avscan/backend/ScanContext.hpp"
@@ -200,6 +201,18 @@ public:
         hw_manager_.installSdkForDeviceAsync(device_id);
     }
 
+    // Survey Control Points (GCPs for Civil Coordinates) & Multi-Scan Tie Points
+    std::vector<backend::SurveyControlPoint> controlPoints() const;
+    size_t autoDetectControlPoints();
+    bool pickControlPointFromRay(const math::Vec3d& ray_origin, const math::Vec3d& ray_dir_unit,
+                                 const std::string& suggested_id = "");
+    void updateControlPoint(size_t index, const backend::SurveyControlPoint& updated);
+    void removeControlPoint(size_t index);
+    bool saveControlPoints();
+    size_t importCivilControlCsv(const std::string& csv_path);
+    backend::ControlPointAlignmentResult alignActiveScanToCivilCoordinates();
+    backend::ControlPointAlignmentResult alignOtherScanByTiePoints(const std::string& other_scan_dir);
+
 private:
     static double steadyNowSec();
     static std::string sanitizeId(const std::string& raw, const std::string& fallback);
@@ -245,6 +258,7 @@ private:
     std::vector<core::LidarPointXYZIRT> cached_global_cloud_;
     std::vector<core::LidarPointXYZIRT> live_preview_cloud_;
     std::unordered_map<slam::VoxelKey, size_t, slam::VoxelKeyHash> live_voxel_index_;
+    std::vector<backend::SurveyControlPoint> control_points_;
 
     std::string active_project_id_;
     std::string active_project_name_;

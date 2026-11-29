@@ -1138,5 +1138,120 @@ core::ExtrinsicCalibrationProfile DesktopSessionController::currentCalibrationPr
     return calib_profile_;
 }
 
+std::vector<backend::SurveyControlPoint> DesktopSessionController::controlPoints() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return control_points_;
+}
+
+size_t DesktopSessionController::autoDetectControlPoints() {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    auto detected = backend::ControlPointManager::autoDetectSurveyTargets(cached_global_cloud_, 12);
+    size_t added = 0;
+    for (auto& cp : detected) {
+        bool dup = false;
+        for (const auto& ex : control_points_) {
+            if ((ex.measured_scan_pos_m - cp.measured_scan_pos_m).norm() < 0.30) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            char buf[32]{};
+            std::snprintf(buf, sizeof(buf), "CP-%02zu", control_points_.size() + 1);
+            cp.unique_id = buf;
+            control_points_.push_back(cp);
+            added++;
+        }
+    }
+    return added;
+}
+
+bool DesktopSessionController::pickControlPointFromRay(const math::Vec3d& ray_origin,
+                                                       const math::Vec3d& ray_dir_unit,
+                                                       const std::string& suggested_id) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    math::Vec3d center;
+    if (!backend::ControlPointManager::pickAndRefineTargetCenter(
+            cached_global_cloud_, ray_origin, ray_dir_unit, center, 0.30)) {
+        return false;
+    }
+    backend::SurveyControlPoint cp;
+    if (!suggested_id.empty()) {
+        cp.unique_id = suggested_id;
+    } else {
+        char buf[32]{};
+        std::snprintf(buf, sizeof(buf), "CP-%02zu", control_points_.size() + 1);
+        cp.unique_id = buf;
+    }
+    cp.measured_scan_pos_m = center;
+    cp.verified_by_user = true;
+    cp.detection_confidence = 1.0;
+    cp.source = "POST_STAKE";
+    control_points_.push_back(cp);
+    return true;
+}
+
+void DesktopSessionController::updateControlPoint(size_t index, const backend::SurveyControlPoint& updated) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (index < control_points_.size()) {
+        control_points_[index] = updated;
+    }
+}
+
+void DesktopSessionController::removeControlPoint(size_t index) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (index < control_points_.size()) {
+        control_points_.erase(control_points_.begin() + static_cast<ptrdiff_t>(index));
+    }
+}
+
+bool DesktopSessionController::saveControlPoints() {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (active_scan_dir_.empty()) return false;
+    return backend::ControlPointManager::saveControlPointsCsv(
+        (fs::path(active_scan_dir_) / "control_points.csv").string(), control_points_);
+}
+
+size_t DesktopSessionController::importCivilControlCsv(const std::string& csv_path) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return backend::ControlPointManager::importCivilCoordinatesCsv(csv_path, control_points_);
+}
+
+backend::ControlPointAlignmentResult DesktopSessionController::alignActiveScanToCivilCoordinates() {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    auto res = backend::ControlPointManager::solveCivilAlignment(control_points_);
+    if (!res.success) return res;
+
+    // Transform entire point cloud, submap keyframes, and control points into Civil Coordinates!
+    for (auto& pt : cached_global_cloud_) {
+        math::Vec3d pw = res.T_target_source.transform(math::Vec3d(pt.x, pt.y, pt.z));
+        pt.x = pw.x; pt.y = pw.y; pt.z = pw.z;
+    }
+    for (auto& sm : pose_graph_.getMutableSubmaps()) {
+        sm.T_world_keyframe = res.T_target_source * sm.T_world_keyframe;
+    }
+    for (auto& cp : control_points_) {
+        cp.measured_scan_pos_m = res.T_target_source.transform(cp.measured_scan_pos_m);
+    }
+    if (!active_scan_dir_.empty()) {
+        backend::ControlPointManager::saveControlPointsCsv(
+            (fs::path(active_scan_dir_) / "control_points.csv").string(), control_points_);
+    }
+    return res;
+}
+
+backend::ControlPointAlignmentResult DesktopSessionController::alignOtherScanByTiePoints(
+    const std::string& other_scan_dir) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    std::vector<backend::SurveyControlPoint> other_cps;
+    fs::path cp_file = fs::path(other_scan_dir) / "control_points.csv";
+    if (!backend::ControlPointManager::loadControlPointsCsv(cp_file.string(), other_cps)) {
+        backend::ControlPointAlignmentResult err;
+        err.message = "No control_points.csv found in " + other_scan_dir;
+        return err;
+    }
+    return backend::ControlPointManager::solveMultiScanTiePointAlignment(control_points_, other_cps);
+}
+
 }  // namespace desktop
 }  // namespace avscan

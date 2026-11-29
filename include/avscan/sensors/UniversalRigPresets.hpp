@@ -95,7 +95,21 @@ public:
             p.rig_config.display_name = "Orbbec Gemini 336L Stereo RGB-D";
             list.push_back(p);
         }
-        // 7. Monocular Camera Standalone (replaces LingBot in AV Scan)
+        // 7. VITURE Luma Ultra XR Glasses (Audited Factory EEPROM: 1080p RGB + 0.133m Stereo + 775Hz IMU)
+        {
+            UniversalHardwareProfile p;
+            p.profile_id = "viture_luma_ultra_xr";
+            p.display_name = "VITURE Luma Ultra XR Glasses (RGB + Stereo Depth + 775Hz IMU)";
+            p.description = "Hands-free XR glasses SLAM (VID 35CA:1104, 133mm stereo baseline, 775Hz IMU, OpenGL->FLU)";
+            p.expected_channels = slam::SENSOR_DEPTH_CAMERA | slam::SENSOR_RGB_CAMERA | slam::SENSOR_IMU;
+            p.rig_config = GenericSensorRigConfig::presetAppleArkitDepth();
+            p.rig_config.rig_id = "viture_luma_ultra";
+            p.rig_config.display_name = "VITURE Luma Ultra XR Glasses";
+            p.rig_config.has_integrated_imu = true;
+            p.rig_config.T_imu_lidar = math::SE3d::Identity();
+            list.push_back(p);
+        }
+        // 8. Monocular Camera Standalone (replaces LingBot in AV Scan)
         {
             UniversalHardwareProfile p;
             p.profile_id = "monocular_camera_standalone";
