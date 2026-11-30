@@ -23,32 +23,52 @@ public:
     static std::vector<UniversalHardwareProfile> allProfiles() {
         std::vector<UniversalHardwareProfile> list;
 
-        // 1. Proprietary ScanAR V4 (Airy + Orbbec Gemini 336L)
+        // 1. AV ScanAR Stereo (Airy + Orbbec Gemini 336L Stereo RGB-D)
         {
             UniversalHardwareProfile p;
             p.profile_id = "scanar_v4_airy_336l";
-            p.display_name = "ScanAR V4 (RoboSense Airy + Orbbec Gemini 336L)";
-            p.description = "Proprietary ScanAR rig: 96-beam Airy LiDAR + 200Hz IMU + Gemini 336L RGB-D";
+            p.display_name = "AV ScanAR Stereo (Airy + Orbbec Gemini 336L)";
+            p.description = "Hardhat / backpack / drone rig: 96-beam Airy LiDAR + 200Hz IMU + Gemini 336L Stereo RGB-D";
             p.expected_channels = slam::SENSOR_LIDAR | slam::SENSOR_DEPTH_CAMERA | slam::SENSOR_RGB_CAMERA | slam::SENSOR_IMU;
             p.rig_config = GenericSensorRigConfig::presetRoboSenseAiry();
             list.push_back(p);
         }
-        // 2. Proprietary iOS Mounted Airy (iPad / iPhone USB-C)
+        // 2. AV ScanAR Stereo Dual RTK (Airy + 336L + Inertial Sense IMX-5 Dual RTK)
         {
             UniversalHardwareProfile p;
-            p.profile_id = "ios_mounted_airy";
-            p.display_name = "iOS Mounted Airy (iPad Air/Pro/iPhone + USB-C Ethernet)";
-            p.description = "Proprietary iOS rig: RoboSense Airy + iOS wide camera + optional Core ML depth";
+            p.profile_id = "scanar_stereo_dual_rtk";
+            p.display_name = "AV ScanAR Stereo Dual RTK (Airy + 336L + IMX-5 Dual RTK)";
+            p.description = "Geodetic hardhat/drone rig: Airy + 336L Stereo + Inertial Sense IMX-5 Dual RTK (Prio-1 IMU + cm RTK)";
+            p.expected_channels = slam::SENSOR_LIDAR | slam::SENSOR_DEPTH_CAMERA | slam::SENSOR_RGB_CAMERA | slam::SENSOR_IMU | slam::SENSOR_GNSS_RTK;
+            p.rig_config = GenericSensorRigConfig::presetRoboSenseAiry();
+            list.push_back(p);
+        }
+        // 3. AV ScanAR (Airy + Monocular Camera)
+        {
+            UniversalHardwareProfile p;
+            p.profile_id = "airy_monocular_cam";
+            p.display_name = "AV ScanAR (Airy + Monocular Camera)";
+            p.description = "Hardhat / backpack / drone rig: Airy LiDAR + IMU + Monocular RGB camera";
             p.expected_channels = slam::SENSOR_LIDAR | slam::SENSOR_RGB_CAMERA | slam::SENSOR_IMU;
             p.rig_config = GenericSensorRigConfig::presetRoboSenseAiry();
             list.push_back(p);
         }
-        // 3. RoboSense Airy + Monocular / Webcam (LiDAR + RGB + IMU, no Depth camera)
+        // 4. AV ScanAR Dual RTK (Airy + Monocular + Inertial Sense uINS-3 Dual RTK)
         {
             UniversalHardwareProfile p;
-            p.profile_id = "airy_monocular_cam";
-            p.display_name = "RoboSense Airy + Monocular / Webcam (LiDAR + RGB + IMU)";
-            p.description = "Airy LiDAR + IMU colorized by onboard webcam or USB monocular RGB camera";
+            p.profile_id = "scanar_dual_rtk";
+            p.display_name = "AV ScanAR Dual RTK (Airy + Monocular + uINS-3 Dual RTK)";
+            p.description = "Geodetic rig: Airy + Monocular RGB + Inertial Sense uINS-3 RUG-3 Dual RTK (Prio-1 IMU + cm RTK)";
+            p.expected_channels = slam::SENSOR_LIDAR | slam::SENSOR_RGB_CAMERA | slam::SENSOR_IMU | slam::SENSOR_GNSS_RTK;
+            p.rig_config = GenericSensorRigConfig::presetRoboSenseAiry();
+            list.push_back(p);
+        }
+        // 5. AV ScanAR M (Universal Mobile USB-C Mount: iOS / Android Phone & Tablet + Airy)
+        {
+            UniversalHardwareProfile p;
+            p.profile_id = "ios_mounted_airy";
+            p.display_name = "AV ScanAR M (iOS / Android Mobile USB-C Mount + Airy)";
+            p.description = "Universal mobile mount: RoboSense Airy + Dual Front/Rear mobile cameras + onboard IMU";
             p.expected_channels = slam::SENSOR_LIDAR | slam::SENSOR_RGB_CAMERA | slam::SENSOR_IMU;
             p.rig_config = GenericSensorRigConfig::presetRoboSenseAiry();
             list.push_back(p);

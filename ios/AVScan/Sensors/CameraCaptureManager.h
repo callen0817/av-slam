@@ -7,9 +7,10 @@
 #include <functional>
 
 typedef NS_ENUM(NSInteger, AVCameraAcquisitionMode) {
-    AVCameraAcquisitionModeAVFoundationPure = 0, // Pure AVFoundation 30fps built-in RGB capture
+    AVCameraAcquisitionModeAVFoundationPure = 0, // Pure AVFoundation 30fps built-in Rear RGB capture
     AVCameraAcquisitionModeARKitSession = 1,     // ARSession camera delivery + diagnostic pose comparison
-    AVCameraAcquisitionModeExternalUsbUvc = 2    // External USB-C UVC camera only (e.g. ScanAR Orbbec Gemini 336L; never built-in iPad cam)
+    AVCameraAcquisitionModeExternalUsbUvc = 2,   // External USB-C UVC camera only (e.g. AV ScanAR Stereo Orbbec 336L)
+    AVCameraAcquisitionModeDualFrontRear = 3     // Simultaneous Front + Rear AVCaptureMultiCamSession (360-deg fast colorization)
 };
 
 @interface CameraCaptureManager : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate, ARSessionDelegate>
@@ -30,6 +31,8 @@ typedef NS_ENUM(NSInteger, AVCameraAcquisitionMode) {
 - (NSArray<NSString *> *)connectedExternalCameraNames;
 - (void)setFrameCallback:(std::function<void(const avscan::core::RgbFrame &)>)frameCallback
    diagnosticPoseCallback:(std::function<void(double, const avscan::math::SE3d &)>)diagPoseCallback;
+- (void)setSecondaryFrameCallback:(std::function<void(const avscan::core::RgbFrame &)>)secondaryCallback;
++ (BOOL)isDualFrontRearSupported;
 
 - (BOOL)startCaptureWithMode:(AVCameraAcquisitionMode)mode;
 - (void)stopCapture;

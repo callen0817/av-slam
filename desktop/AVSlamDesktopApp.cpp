@@ -165,7 +165,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    GLFWwindow* window = glfwCreateWindow(1440, 900, "AV SLAM AGNOSTIC (Phase 3) — Universal Multi-Sensor SLAM", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(1440, 900, "AV Scan — Powered by AV SLAM (Universal Multi-Sensor)", nullptr, nullptr);
     if (!window) {
         glfwTerminate();
         return 1;
@@ -387,7 +387,7 @@ int main(int argc, char** argv) {
 
         // Top Navigation Bar
         if (ImGui::BeginMainMenuBar()) {
-            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "AV SLAM");
+            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "AV SCAN");
             ImGui::Separator();
             if (ImGui::Button(in_project_lobby ? "Scanner View" : "Home / Projects")) {
                 in_project_lobby = !in_project_lobby;
@@ -562,7 +562,7 @@ int main(int argc, char** argv) {
             ImGui::SetNextWindowPos(ImVec2(static_cast<float>(fb_w) * 0.5f, static_cast<float>(fb_h) * 0.5f),
                                     ImGuiCond_Always, ImVec2(0.5f, 0.5f));
             ImGui::SetNextWindowSize(ImVec2(960, 560), ImGuiCond_Always);
-            ImGui::Begin("AV SLAM — Project & Live C-SLAM Lobby", nullptr,
+            ImGui::Begin("AV Scan — Project & Live C-SLAM Lobby", nullptr,
                          ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove);
 
             ImGui::Columns(2, "LobbyCols", true);

@@ -33,12 +33,15 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
 @implementation CameraCaptureManager {
     AVCaptureSession *_avSession;
     AVCaptureDevice *_videoDevice;
+    AVCaptureVideoDataOutput *_secondaryOutput;
+    BOOL _currentBufferIsSecondary;
     dispatch_queue_t _captureQueue;
     dispatch_queue_t _sessionQueue;
     ARSession *_arSession;
 
     std::mutex _cbMutex;
     std::function<void(const avscan::core::RgbFrame &)> _onFrame;
+    std::function<void(const avscan::core::RgbFrame &)> _onSecondaryFrame;
     std::function<void(double, const avscan::math::SE3d &)> _onDiagPose;
 
     std::atomic<uint64_t> _frameCounter;
@@ -523,6 +526,88 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
     return session.isRunning ? YES : NO;
 }
 
++ (BOOL)isDualFrontRearSupported {
+    return [AVCaptureMultiCamSession isMultiCamSupported];
+}
+
+- (void)setSecondaryFrameCallback:(std::function<void(const avscan::core::RgbFrame &)>)secondaryCallback {
+    std::lock_guard<std::mutex> lock(_cbMutex);
+    _onSecondaryFrame = std::move(secondaryCallback);
+}
+
+- (BOOL)startDualFrontRearLockedOnSessionQueue:(uint64_t)generation {
+    if (![AVCaptureMultiCamSession isMultiCamSupported]) {
+        return [self startAvFoundationLockedOnSessionQueue:generation];
+    }
+    AVCaptureDevice *backDev = [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                                                  mediaType:AVMediaTypeVideo
+                                                                   position:AVCaptureDevicePositionBack];
+    AVCaptureDevice *frontDev = [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                                                   mediaType:AVMediaTypeVideo
+                                                                    position:AVCaptureDevicePositionFront];
+    if (!backDev || !frontDev) {
+        return [self startAvFoundationLockedOnSessionQueue:generation];
+    }
+
+    AVCaptureMultiCamSession *mcSession = [[AVCaptureMultiCamSession alloc] init];
+    [mcSession beginConfiguration];
+
+    NSError *err1 = nil, *err2 = nil;
+    AVCaptureDeviceInput *backIn = [AVCaptureDeviceInput deviceInputWithDevice:backDev error:&err1];
+    AVCaptureDeviceInput *frontIn = [AVCaptureDeviceInput deviceInputWithDevice:frontDev error:&err2];
+    if (!backIn || !frontIn || ![mcSession canAddInput:backIn] || ![mcSession canAddInput:frontIn]) {
+        [mcSession commitConfiguration];
+        return [self startAvFoundationLockedOnSessionQueue:generation];
+    }
+    [mcSession addInputWithNoConnections:backIn];
+    [mcSession addInputWithNoConnections:frontIn];
+
+    AVCaptureVideoDataOutput *backOut = [[AVCaptureVideoDataOutput alloc] init];
+    backOut.alwaysDiscardsLateVideoFrames = YES;
+    backOut.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA) };
+    [backOut setSampleBufferDelegate:self queue:_captureQueue];
+
+    AVCaptureVideoDataOutput *frontOut = [[AVCaptureVideoDataOutput alloc] init];
+    frontOut.alwaysDiscardsLateVideoFrames = YES;
+    frontOut.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA) };
+    [frontOut setSampleBufferDelegate:self queue:_captureQueue];
+
+    if (![mcSession canAddOutput:backOut] || ![mcSession canAddOutput:frontOut]) {
+        [mcSession commitConfiguration];
+        return [self startAvFoundationLockedOnSessionQueue:generation];
+    }
+    [mcSession addOutputWithNoConnections:backOut];
+    [mcSession addOutputWithNoConnections:frontOut];
+
+    AVCaptureInputPort *backPort = [backIn portsWithMediaType:AVMediaTypeVideo sourceDeviceType:backDev.deviceType sourceDevicePosition:AVCaptureDevicePositionBack].firstObject;
+    AVCaptureInputPort *frontPort = [frontIn portsWithMediaType:AVMediaTypeVideo sourceDeviceType:frontDev.deviceType sourceDevicePosition:AVCaptureDevicePositionFront].firstObject;
+    if (backPort) {
+        AVCaptureConnection *c1 = [AVCaptureConnection connectionWithInputPorts:@[backPort] output:backOut];
+        if ([mcSession canAddConnection:c1]) {
+            [mcSession addConnection:c1];
+            if (c1.isCameraIntrinsicMatrixDeliverySupported) c1.cameraIntrinsicMatrixDeliveryEnabled = YES;
+        }
+    }
+    if (frontPort) {
+        AVCaptureConnection *c2 = [AVCaptureConnection connectionWithInputPorts:@[frontPort] output:frontOut];
+        if ([mcSession canAddConnection:c2]) {
+            [mcSession addConnection:c2];
+            if (c2.isCameraIntrinsicMatrixDeliverySupported) c2.cameraIntrinsicMatrixDeliveryEnabled = YES;
+        }
+    }
+
+    [mcSession commitConfiguration];
+    [mcSession startRunning];
+
+    _avSession = mcSession;
+    _videoDevice = backDev;
+    _secondaryOutput = frontOut;
+    _activeMode = AVCameraAcquisitionModeDualFrontRear;
+    _runningAtomic.store(mcSession.isRunning ? true : false);
+    [self setStatusSummaryText:(mcSession.isRunning ? @"DUAL FRONT+REAR LIVE" : @"DUAL CAM STARTING")];
+    return mcSession.isRunning ? YES : NO;
+}
+
 - (void)startCaptureInternalMode:(AVCameraAcquisitionMode)mode generation:(uint64_t)generation {
     CameraCaptureManager * __weak weakSelf = self;
     dispatch_async(_sessionQueue, ^{
@@ -534,6 +619,11 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
 
         if (mode == AVCameraAcquisitionModeExternalUsbUvc) {
             [strongSelf startExternalUsbLockedOnSessionQueue:generation];
+            return;
+        }
+
+        if (mode == AVCameraAcquisitionModeDualFrontRear) {
+            [strongSelf startDualFrontRearLockedOnSessionQueue:generation];
             return;
         }
 
@@ -783,12 +873,14 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
         }
         if (_activeMode == AVCameraAcquisitionModeExternalUsbUvc) {
             _statusSummaryValue = @"USB 336L LIVE";
+        } else if (_activeMode == AVCameraAcquisitionModeDualFrontRear) {
+            _statusSummaryValue = @"DUAL FRONT+REAR LIVE";
         } else if (_activeMode == AVCameraAcquisitionModeARKitSession) {
             _statusSummaryValue = @"ARKIT LIVE";
         } else {
             _statusSummaryValue = @"AVFOUNDATION LIVE";
         }
-        cb = _onFrame;
+        cb = _currentBufferIsSecondary ? _onSecondaryFrame : _onFrame;
     }
     if (cb) {
         cb(frame);
@@ -800,7 +892,7 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
 - (void)captureOutput:(AVCaptureOutput *)output
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
        fromConnection:(AVCaptureConnection *)connection {
-    (void)output;
+    const BOOL isSecondaryFront = (_secondaryOutput != nil && output == _secondaryOutput);
     (void)connection;
 
     CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
@@ -858,11 +950,13 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         isoVal = _videoDevice.ISO;
     }
 
+    _currentBufferIsSecondary = isSecondaryFront;
     [self processPixelBuffer:pixelBuffer
                 timestampSec:timestampSec
                   intrinsics:intr
             exposureDuration:expSec
                          iso:isoVal];
+    _currentBufferIsSecondary = NO;
 }
 
 #pragma mark - ARSessionDelegate
