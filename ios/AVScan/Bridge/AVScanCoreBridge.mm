@@ -993,6 +993,14 @@ void rebuildLiveVoxelIndex(
     return avscan::exporters::PointCloudExporter::exportToE57(filePath.UTF8String, _cachedGlobalCloud) ? YES : NO;
 }
 
+- (BOOL)exportCurrentMapToAvSplatPackage:(NSString *)outputDir {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    std::string base = _activeProjectId ? _activeProjectId.UTF8String : "avscan_map";
+    return avscan::exporters::PointCloudExporter::exportAvSplatPackage(
+        outputDir.UTF8String, base, _cachedGlobalCloud, _poseGraph.getSubmaps(),
+        avscan::core::DeviceProfileRegistry::instance().activeProfile().default_intrinsics) ? YES : NO;
+}
+
 - (BOOL)exportCurrentMapToSpatialBundle:(NSString *)outputDir error:(NSError **)error {
     std::lock_guard<std::mutex> lock(_stateMutex);
 
@@ -1002,24 +1010,24 @@ void rebuildLiveVoxelIndex(
     config.device_profile_id = avscan::core::DeviceProfileRegistry::instance().activeProfile().profile_id;
     config.target_av_showcase_dir = "";
 
-    // Build stations from optimized keyframe submaps
-    std::vector<avscan::export_bundle::PanoStationRecord> stations;
-    const auto &submaps = _poseGraph.getSubmaps();
-    for (size_t i = 0; i < submaps.size(); ++i) {
-        avscan::export_bundle::PanoStationRecord st;
-        st.station_id = "st_" + std::to_string(i);
-        st.station_index = i;
-        st.keyframe_id = submaps[i].keyframe_id;
-        st.timestamp_sec = submaps[i].timestamp_sec;
-        st.T_world_station = submaps[i].T_world_keyframe;
-        st.point_count = submaps[i].local_points.size();
-        st.pano_image_relpath = "panos/pano_" + std::to_string(i) + ".jpg";
-        st.depth_image_relpath = "panos/pano_" + std::to_string(i) + "_depth.png";
-        stations.push_back(st);
-    }
-
-    // Trajectory frames
+    // Trajectory frames -> evenly spaced virtual scan stations every 3.0 m (auto-renders 360° panos)
     auto states = _slamEngine.getTrajectory();
+    std::vector<avscan::export_bundle::PanoStationRecord> stations =
+        avscan::export_bundle::AvSpatialBundleExporter::generateVirtualStationsFromTrajectory(states, 3.0, 24);
+    if (stations.empty()) {
+        const auto &submaps = _poseGraph.getSubmaps();
+        for (size_t i = 0; i < submaps.size() && stations.size() < 24; ++i) {
+            avscan::export_bundle::PanoStationRecord st;
+            st.station_id = "st_" + std::to_string(i);
+            st.station_index = i;
+            st.keyframe_id = submaps[i].keyframe_id;
+            st.timestamp_sec = submaps[i].timestamp_sec;
+            st.T_world_station = submaps[i].T_world_keyframe;
+            st.point_count = submaps[i].local_points.size();
+            st.pano_image_relpath = "panos/" + st.station_id + ".png";
+            stations.push_back(st);
+        }
+    }
 
     bool ok = avscan::export_bundle::AvSpatialBundleExporter::exportWalkthroughBundle(
         outputDir.UTF8String, config, _cachedGlobalCloud, states, _latestFloorPlan, stations);

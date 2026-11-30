@@ -77,6 +77,7 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
 - (BOOL)exportCurrentMapToPly:(NSString *)filePath;
 - (BOOL)exportCurrentMapToPcd:(NSString *)filePath;
 - (BOOL)exportCurrentMapToE57:(NSString *)filePath;
+- (BOOL)exportCurrentMapToAvSplatPackage:(NSString *)outputDir;
 - (BOOL)exportCurrentMapToSpatialBundle:(NSString *)outputDir error:(NSError **)error;
 - (BOOL)exportCurrentMapToAvShowcaseProject:(NSString *)showcaseRootDir error:(NSError **)error;
 

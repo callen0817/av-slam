@@ -1141,14 +1141,24 @@ int main(int argc, char** argv) {
             ImGui::Begin("Export AV Ecosystem Package", &show_export_modal, ImGuiWindowFlags_AlwaysAutoResize);
             std::string dir = controller.activeScanDir();
             ImGui::Text("Output Directory: %s", dir.c_str());
-            if (ImGui::Button("Export AV Splat (Native 3DGS .PLY + transforms.json)")) {
+            ImGui::Separator();
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.48f, 0.30f, 1.0f));
+            if (ImGui::Button("Export All (PLY + PCD + E57 + AV Splat + Bundle + 360 Panos)", ImVec2(460, 34))) {
+                bool ok = controller.exportAll(dir);
+                export_status = ok
+                    ? "Exported ALL formats (PLY/PCD/E57 + AV Splat + Bundle + 360 Panos)!"
+                    : "Export All completed with warnings.";
+            }
+            ImGui::PopStyleColor();
+            ImGui::Separator();
+            if (ImGui::Button("Export AV Splat (Native 3DGS .PLY + .av.json + transforms.json)")) {
                 std::string sdir = (std::filesystem::path(dir) / "av_splat").string();
                 bool ok = controller.exportAvSplatPackage(sdir);
                 export_status = ok ? "Exported AV Splat 3DGS package!" : "AV Splat export failed.";
             }
-            if (ImGui::Button("Export AV Spatial Bundle v1.1")) {
+            if (ImGui::Button("Export AV Spatial Bundle v1.1 + Virtual 360 Panos")) {
                 bool ok = controller.exportSpatialBundle(dir);
-                export_status = ok ? "Exported Spatial Bundle!" : "Bundle export failed.";
+                export_status = ok ? "Exported Spatial Bundle + Virtual 360 Panos!" : "Bundle export failed.";
             }
             if (ImGui::Button("Export PLY + PCD + E57")) {
                 std::string base = controller.activeScanId().empty() ? "avscan_map" : controller.activeScanId();

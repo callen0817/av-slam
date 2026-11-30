@@ -73,6 +73,22 @@ public:
     // 4. Synthesizes a 2D floor keyplan image in PNG format matching AV Structure 5cm/px standard
     static bool exportFloorKeyplanPng(const std::string& out_png_path,
                                       const quality::FloorPlanGrid2D& plan);
+
+    // 5. Generates evenly spaced virtual scan stations along a SLAM trajectory (default every 3.0 m)
+    //    so mobile SLAM scans automatically include navigable virtual stations without a 360° camera.
+    static std::vector<PanoStationRecord> generateVirtualStationsFromTrajectory(
+        const std::vector<core::SlamState>& trajectory,
+        double spacing_m = 3.0,
+        size_t max_stations = 24);
+
+    // 6. Synthesizes a 360° x 180° ASTM E2807 equirectangular panorama PNG directly from the
+    //    colorized 3D point cloud at T_world_station (no dedicated 360° camera required).
+    static bool renderEquirectangularPanoPng(
+        const std::string& out_png_path,
+        const std::vector<core::LidarPointXYZIRT>& global_cloud,
+        const math::SE3d& T_world_station,
+        uint32_t width = 1024,
+        uint32_t height = 512);
 };
 
 } // namespace export_bundle

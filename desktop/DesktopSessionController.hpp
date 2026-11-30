@@ -187,6 +187,7 @@ public:
     bool exportGaussianSplatPly(const std::string& path);
     bool exportAvSplatPackage(const std::string& output_dir);
     bool exportSpatialBundle(const std::string& output_dir);
+    bool exportAll(const std::string& output_dir);
 
     // Collaborative SLAM (C-SLAM) — Interoperates with iOS AV SLAM, AV Scan iOS, Jetson & Windows
     bool setCollaborativeSlamEnabled(bool enabled);

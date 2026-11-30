@@ -1143,23 +1143,47 @@ bool DesktopSessionController::exportSpatialBundle(const std::string& output_dir
     export_bundle::AvShowcaseProjectConfig cfg;
     cfg.project_id = active_project_id_;
     cfg.project_name = active_project_name_;
+    cfg.scan_id = active_scan_id_.empty() ? "SCAN_001" : active_scan_id_;
     cfg.device_profile_id = activeDeviceProfileId();
 
-    std::vector<export_bundle::PanoStationRecord> stations;
-    const auto& submaps = pose_graph_.getSubmaps();
-    for (size_t i = 0; i < submaps.size(); ++i) {
-        export_bundle::PanoStationRecord st;
-        st.station_id = "st_" + std::to_string(i);
-        st.station_index = i;
-        st.keyframe_id = submaps[i].keyframe_id;
-        st.timestamp_sec = submaps[i].timestamp_sec;
-        st.T_world_station = submaps[i].T_world_keyframe;
-        st.point_count = submaps[i].local_points.size();
-        stations.push_back(st);
-    }
     auto traj = agnostic_engine_.getTrajectory();
+    std::vector<export_bundle::PanoStationRecord> stations =
+        export_bundle::AvSpatialBundleExporter::generateVirtualStationsFromTrajectory(traj, 3.0, 24);
+    if (stations.empty()) {
+        const auto& submaps = pose_graph_.getSubmaps();
+        for (size_t i = 0; i < submaps.size() && stations.size() < 24; ++i) {
+            export_bundle::PanoStationRecord st;
+            st.station_id = "st_" + std::to_string(i);
+            st.station_index = i;
+            st.keyframe_id = submaps[i].keyframe_id;
+            st.timestamp_sec = submaps[i].timestamp_sec;
+            st.T_world_station = submaps[i].T_world_keyframe;
+            st.pano_image_relpath = "panos/" + st.station_id + ".png";
+            st.point_count = submaps[i].local_points.size();
+            stations.push_back(st);
+        }
+    }
     return export_bundle::AvSpatialBundleExporter::exportWalkthroughBundle(
         output_dir, cfg, cached_global_cloud_, traj, latest_floor_plan_, stations);
+}
+
+bool DesktopSessionController::exportAll(const std::string& output_dir) {
+    if (output_dir.empty()) return false;
+    std::error_code ec;
+    fs::create_directories(output_dir, ec);
+    const std::string base = active_scan_id_.empty() ? "avscan_map" : active_scan_id_;
+
+    bool ok_ply = exportPly((fs::path(output_dir) / (base + ".ply")).string());
+    bool ok_pcd = exportPcd((fs::path(output_dir) / (base + ".pcd")).string());
+    bool ok_e57 = exportE57((fs::path(output_dir) / (base + ".e57")).string());
+    bool ok_splat = exportAvSplatPackage((fs::path(output_dir) / "av_splat").string());
+    bool ok_bundle = exportSpatialBundle(output_dir);
+
+    // Save survey control points CSV alongside exports if any exist
+    if (!controlPoints().empty()) {
+        saveControlPoints();
+    }
+    return ok_ply && ok_pcd && ok_e57 && ok_splat && ok_bundle;
 }
 
 bool DesktopSessionController::setCollaborativeSlamEnabled(bool enabled) {

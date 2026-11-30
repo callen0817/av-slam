@@ -43,6 +43,115 @@ std::string getCurrentDateIso() {
     return ss.str();
 }
 
+bool writeRgbPng(const std::string& out_png_path,
+                 uint32_t width,
+                 uint32_t height,
+                 const std::vector<uint8_t>& rgb) {
+    if (width == 0 || height == 0 || rgb.size() < static_cast<size_t>(width) * height * 3) {
+        return false;
+    }
+    fs::path p(out_png_path);
+    std::error_code ec;
+    if (p.has_parent_path()) {
+        fs::create_directories(p.parent_path(), ec);
+    }
+
+    // Build raw RGB scanlines: 1 filter byte (0=None) + width * 3 bytes per row
+    const size_t row_bytes = 1 + static_cast<size_t>(width) * 3;
+    std::vector<uint8_t> raw(row_bytes * height, 0);
+    for (uint32_t y = 0; y < height; ++y) {
+        uint8_t* dst = raw.data() + static_cast<size_t>(y) * row_bytes;
+        dst[0] = 0; // PNG filter type 0 (None)
+        const uint8_t* src = rgb.data() + static_cast<size_t>(y) * width * 3;
+        std::memcpy(dst + 1, src, static_cast<size_t>(width) * 3);
+    }
+
+    auto appendBe32 = [](std::vector<uint8_t>& buf, uint32_t v) {
+        buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+        buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+        buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+        buf.push_back(static_cast<uint8_t>(v & 0xFF));
+    };
+
+    auto crc32 = [](const uint8_t* data, size_t len) -> uint32_t {
+        uint32_t c = 0xFFFFFFFFu;
+        for (size_t i = 0; i < len; ++i) {
+            c ^= data[i];
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+        }
+        return c ^ 0xFFFFFFFFu;
+    };
+
+    auto appendChunk = [&](std::vector<uint8_t>& out_buf, const char type[4], const std::vector<uint8_t>& data) {
+        appendBe32(out_buf, static_cast<uint32_t>(data.size()));
+        size_t type_start = out_buf.size();
+        out_buf.insert(out_buf.end(), type, type + 4);
+        out_buf.insert(out_buf.end(), data.begin(), data.end());
+        uint32_t crc = crc32(out_buf.data() + type_start, 4 + data.size());
+        appendBe32(out_buf, crc);
+    };
+
+    // Wrap raw scanlines in RFC 1950 zlib stream with uncompressed DEFLATE stored blocks
+    std::vector<uint8_t> zlib_data;
+    zlib_data.reserve(raw.size() + 64 + (raw.size() / 65535 + 1) * 5);
+    zlib_data.push_back(0x78); // CMF: Deflate, 32K window
+    zlib_data.push_back(0x01); // FLG: no dict, check bits valid (0x7801 % 31 == 0)
+
+    size_t offset = 0;
+    const size_t max_block = 65535;
+    while (offset < raw.size()) {
+        size_t chunk_len = std::min(max_block, raw.size() - offset);
+        bool is_final = (offset + chunk_len >= raw.size());
+        zlib_data.push_back(is_final ? 0x01 : 0x00);
+        uint16_t len16 = static_cast<uint16_t>(chunk_len);
+        uint16_t nlen16 = static_cast<uint16_t>(~len16);
+        zlib_data.push_back(static_cast<uint8_t>(len16 & 0xFF));
+        zlib_data.push_back(static_cast<uint8_t>((len16 >> 8) & 0xFF));
+        zlib_data.push_back(static_cast<uint8_t>(nlen16 & 0xFF));
+        zlib_data.push_back(static_cast<uint8_t>((nlen16 >> 8) & 0xFF));
+        zlib_data.insert(zlib_data.end(), raw.begin() + offset, raw.begin() + offset + chunk_len);
+        offset += chunk_len;
+    }
+
+    // Adler-32 over raw scanlines
+    uint32_t s1 = 1, s2 = 0;
+    for (uint8_t byte : raw) {
+        s1 = (s1 + byte) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+    }
+    appendBe32(zlib_data, (s2 << 16) | s1);
+
+    // Assemble complete PNG byte stream
+    std::vector<uint8_t> png;
+    static const uint8_t kPngSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    png.insert(png.end(), kPngSig, kPngSig + 8);
+
+    std::vector<uint8_t> ihdr;
+    appendBe32(ihdr, width);
+    appendBe32(ihdr, height);
+    ihdr.push_back(8); // bit depth
+    ihdr.push_back(2); // color type: Truecolor RGB
+    ihdr.push_back(0); // compression
+    ihdr.push_back(0); // filter
+    ihdr.push_back(0); // interlace
+    appendChunk(png, "IHDR", ihdr);
+    appendChunk(png, "IDAT", zlib_data);
+    appendChunk(png, "IEND", {});
+
+    std::ofstream out(out_png_path, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return false;
+    out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+    return out.good();
+}
+
+std::string formatStationId(size_t idx) {
+    std::ostringstream ss;
+    ss << "st_" << std::setw(3) << std::setfill('0') << idx;
+    return ss.str();
+}
+
 } // anonymous namespace
 
 bool AvSpatialBundleExporter::writeLod0Bin(const std::string& out_bin_path,
@@ -140,20 +249,11 @@ bool AvSpatialBundleExporter::readLod0Bin(const std::string& in_bin_path,
 
 bool AvSpatialBundleExporter::exportFloorKeyplanPng(const std::string& out_png_path,
                                                    const quality::FloorPlanGrid2D& plan) {
-    fs::path p(out_png_path);
-    std::error_code ec;
-    fs::create_directories(p.parent_path(), ec);
-
     const uint32_t width = static_cast<uint32_t>(std::max(16, plan.width_cells));
     const uint32_t height = static_cast<uint32_t>(std::max(16, plan.height_cells));
-
-    // Build raw RGB scanlines: 1 filter byte (0=None) + width * 3 bytes per row
-    const size_t row_bytes = 1 + static_cast<size_t>(width) * 3;
-    std::vector<uint8_t> raw(row_bytes * height, 0);
+    std::vector<uint8_t> rgb(static_cast<size_t>(width) * height * 3, 0);
 
     for (uint32_t y = 0; y < height; ++y) {
-        uint8_t* dst = raw.data() + static_cast<size_t>(y) * row_bytes;
-        dst[0] = 0; // PNG filter type 0 (None)
         // Flip Y so +Y world is top of image
         int src_y = static_cast<int>(height - 1 - y);
         for (uint32_t x = 0; x < width; ++x) {
@@ -166,90 +266,166 @@ bool AvSpatialBundleExporter::exportFloorKeyplanPng(const std::string& out_png_p
             uint8_t r = 10, g = 12, b = 16; // unknown = obsidian
             if (occ == 2) { r = 229; g = 201; b = 131; }      // wall = AV gold
             else if (occ == 1) { r = 24; g = 28; b = 38; }    // free space = dark slate
-            dst[1 + x * 3 + 0] = r;
-            dst[1 + x * 3 + 1] = g;
-            dst[1 + x * 3 + 2] = b;
+            size_t idx = (static_cast<size_t>(y) * width + x) * 3;
+            rgb[idx + 0] = r;
+            rgb[idx + 1] = g;
+            rgb[idx + 2] = b;
+        }
+    }
+    return writeRgbPng(out_png_path, width, height, rgb);
+}
+
+std::vector<PanoStationRecord> AvSpatialBundleExporter::generateVirtualStationsFromTrajectory(
+    const std::vector<core::SlamState>& trajectory,
+    double spacing_m,
+    size_t max_stations) {
+    std::vector<PanoStationRecord> stations;
+    if (trajectory.empty() || max_stations == 0) return stations;
+
+    const double min_step = std::max(0.5, spacing_m);
+    auto makeStation = [&](size_t idx, const core::SlamState& st) {
+        PanoStationRecord rec;
+        rec.station_id = formatStationId(idx);
+        rec.station_index = idx;
+        rec.keyframe_id = idx;
+        rec.timestamp_sec = st.timestamp_sec;
+        rec.T_world_station = st.T_world_body;
+        rec.pano_image_relpath = "panos/" + rec.station_id + ".png";
+        rec.depth_image_relpath = "";
+        return rec;
+    };
+
+    stations.push_back(makeStation(0, trajectory.front()));
+    math::Vec3d last_pos = trajectory.front().T_world_body.t;
+
+    for (size_t i = 1; i < trajectory.size() && stations.size() < max_stations; ++i) {
+        const auto& pos = trajectory[i].T_world_body.t;
+        const double dist = (pos - last_pos).norm();
+        if (dist >= min_step) {
+            stations.push_back(makeStation(stations.size(), trajectory[i]));
+            last_pos = pos;
         }
     }
 
-    auto appendBe32 = [](std::vector<uint8_t>& buf, uint32_t v) {
-        buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
-        buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
-        buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
-        buf.push_back(static_cast<uint8_t>(v & 0xFF));
-    };
+    // Always include the endpoint if we moved meaningfully past the last station
+    if (stations.size() < max_stations && trajectory.size() > 1) {
+        const double tail_dist = (trajectory.back().T_world_body.t - last_pos).norm();
+        if (tail_dist >= min_step * 0.5) {
+            stations.push_back(makeStation(stations.size(), trajectory.back()));
+        }
+    }
+    return stations;
+}
 
-    auto crc32 = [](const uint8_t* data, size_t len) -> uint32_t {
-        uint32_t c = 0xFFFFFFFFu;
-        for (size_t i = 0; i < len; ++i) {
-            c ^= data[i];
-            for (int k = 0; k < 8; ++k) {
-                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+bool AvSpatialBundleExporter::renderEquirectangularPanoPng(
+    const std::string& out_png_path,
+    const std::vector<core::LidarPointXYZIRT>& global_cloud,
+    const math::SE3d& T_world_station,
+    uint32_t width,
+    uint32_t height) {
+    if (width < 32 || height < 16) return false;
+
+    const size_t n_px = static_cast<size_t>(width) * height;
+    std::vector<uint8_t> rgb(n_px * 3, 0);
+    std::vector<float> zbuf(n_px, 1e9f);
+
+    // Subtle obsidian-slate sky/ground background gradient
+    for (uint32_t y = 0; y < height; ++y) {
+        const double frac = static_cast<double>(y) / static_cast<double>(height - 1);
+        const double horizon = 1.0 - std::min(1.0, std::abs(frac - 0.5) * 2.0);
+        const uint8_t bg_r = static_cast<uint8_t>(12.0 + 16.0 * horizon);
+        const uint8_t bg_g = static_cast<uint8_t>(16.0 + 20.0 * horizon);
+        const uint8_t bg_b = static_cast<uint8_t>(24.0 + 26.0 * horizon);
+        for (uint32_t x = 0; x < width; ++x) {
+            size_t idx = (static_cast<size_t>(y) * width + x) * 3;
+            rgb[idx + 0] = bg_r;
+            rgb[idx + 1] = bg_g;
+            rgb[idx + 2] = bg_b;
+        }
+    }
+
+    const math::SE3d T_station_world = T_world_station.inverse();
+    constexpr double kPi = 3.14159265358979323846;
+    const int w_i = static_cast<int>(width);
+    const int h_i = static_cast<int>(height);
+
+    for (const auto& p : global_cloud) {
+        const math::Vec3d lp = T_station_world.so3 * math::Vec3d(p.x, p.y, p.z) + T_station_world.t;
+        const double r = lp.norm();
+        if (r < 0.25 || r > 28.0) continue;
+
+        // ASTM E2807 equirectangular: +X at u=0.5, +Y left (u<0.5), +Z up (v<0.5)
+        const double az = std::atan2(lp.y, lp.x);
+        const double el = std::asin(std::clamp(lp.z / r, -1.0, 1.0));
+        const double u = 0.5 - az / (2.0 * kPi);
+        const double v = 0.5 - el / kPi;
+
+        int cx = static_cast<int>(std::floor(u * static_cast<double>(width))) % w_i;
+        if (cx < 0) cx += w_i;
+        int cy = std::clamp(static_cast<int>(std::floor(v * static_cast<double>(height))), 0, h_i - 1);
+
+        uint8_t cr = p.r, cg = p.g, cb = p.b;
+        if (cr == 0 && cg == 0 && cb == 0) {
+            const float inten = std::clamp(p.intensity > 1.0f ? (p.intensity / 255.0f) : p.intensity, 0.18f, 1.0f);
+            const uint8_t gray = static_cast<uint8_t>(inten * 220.0f);
+            cr = gray;
+            cg = gray;
+            cb = static_cast<uint8_t>(std::min(255, static_cast<int>(gray) + 12));
+        }
+
+        const int rad = (r < 3.5) ? 2 : ((r < 10.0) ? 1 : 0);
+        const float rf = static_cast<float>(r);
+        for (int dy = -rad; dy <= rad; ++dy) {
+            const int py = cy + dy;
+            if (py < 0 || py >= h_i) continue;
+            for (int dx = -rad; dx <= rad; ++dx) {
+                int px = cx + dx;
+                if (px < 0) px += w_i;
+                else if (px >= w_i) px -= w_i;
+                const size_t pidx = static_cast<size_t>(py) * width + static_cast<size_t>(px);
+                if (rf < zbuf[pidx]) {
+                    zbuf[pidx] = rf;
+                    rgb[pidx * 3 + 0] = cr;
+                    rgb[pidx * 3 + 1] = cg;
+                    rgb[pidx * 3 + 2] = cb;
+                }
             }
         }
-        return c ^ 0xFFFFFFFFu;
-    };
-
-    auto appendChunk = [&](std::vector<uint8_t>& out_buf, const char type[4], const std::vector<uint8_t>& data) {
-        appendBe32(out_buf, static_cast<uint32_t>(data.size()));
-        size_t type_start = out_buf.size();
-        out_buf.insert(out_buf.end(), type, type + 4);
-        out_buf.insert(out_buf.end(), data.begin(), data.end());
-        uint32_t crc = crc32(out_buf.data() + type_start, 4 + data.size());
-        appendBe32(out_buf, crc);
-    };
-
-    // Wrap raw scanlines in RFC 1950 zlib stream with uncompressed DEFLATE stored blocks
-    std::vector<uint8_t> zlib_data;
-    zlib_data.reserve(raw.size() + 64);
-    zlib_data.push_back(0x78); // CMF: Deflate, 32K window
-    zlib_data.push_back(0x01); // FLG: no dict, check bits valid (0x7801 % 31 == 0)
-
-    size_t offset = 0;
-    const size_t max_block = 65535;
-    while (offset < raw.size()) {
-        size_t chunk_len = std::min(max_block, raw.size() - offset);
-        bool is_final = (offset + chunk_len >= raw.size());
-        zlib_data.push_back(is_final ? 0x01 : 0x00);
-        uint16_t len16 = static_cast<uint16_t>(chunk_len);
-        uint16_t nlen16 = static_cast<uint16_t>(~len16);
-        zlib_data.push_back(static_cast<uint8_t>(len16 & 0xFF));
-        zlib_data.push_back(static_cast<uint8_t>((len16 >> 8) & 0xFF));
-        zlib_data.push_back(static_cast<uint8_t>(nlen16 & 0xFF));
-        zlib_data.push_back(static_cast<uint8_t>((nlen16 >> 8) & 0xFF));
-        zlib_data.insert(zlib_data.end(), raw.begin() + offset, raw.begin() + offset + chunk_len);
-        offset += chunk_len;
     }
 
-    // Adler-32 over raw scanlines
-    uint32_t s1 = 1, s2 = 0;
-    for (uint8_t byte : raw) {
-        s1 = (s1 + byte) % 65521u;
-        s2 = (s2 + s1) % 65521u;
+    // 1-pass neighbor hole-fill to smooth sparse LiDAR scanline gaps
+    std::vector<uint8_t> filled = rgb;
+    for (int y = 1; y < h_i - 1; ++y) {
+        for (int x = 0; x < w_i; ++x) {
+            const size_t pidx = static_cast<size_t>(y) * width + static_cast<size_t>(x);
+            if (zbuf[pidx] < 1e8f) continue;
+            const int xl = (x == 0) ? (w_i - 1) : (x - 1);
+            const int xr = (x + 1 == w_i) ? 0 : (x + 1);
+            const size_t n4[4] = {
+                static_cast<size_t>(y) * width + static_cast<size_t>(xl),
+                static_cast<size_t>(y) * width + static_cast<size_t>(xr),
+                static_cast<size_t>(y - 1) * width + static_cast<size_t>(x),
+                static_cast<size_t>(y + 1) * width + static_cast<size_t>(x)
+            };
+            int cnt = 0;
+            int sr = 0, sg = 0, sb = 0;
+            for (size_t ni : n4) {
+                if (zbuf[ni] < 1e8f) {
+                    sr += rgb[ni * 3 + 0];
+                    sg += rgb[ni * 3 + 1];
+                    sb += rgb[ni * 3 + 2];
+                    ++cnt;
+                }
+            }
+            if (cnt >= 2) {
+                filled[pidx * 3 + 0] = static_cast<uint8_t>(sr / cnt);
+                filled[pidx * 3 + 1] = static_cast<uint8_t>(sg / cnt);
+                filled[pidx * 3 + 2] = static_cast<uint8_t>(sb / cnt);
+            }
+        }
     }
-    appendBe32(zlib_data, (s2 << 16) | s1);
 
-    // Assemble complete PNG byte stream
-    std::vector<uint8_t> png;
-    static const uint8_t kPngSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
-    png.insert(png.end(), kPngSig, kPngSig + 8);
-
-    std::vector<uint8_t> ihdr;
-    appendBe32(ihdr, width);
-    appendBe32(ihdr, height);
-    ihdr.push_back(8); // bit depth
-    ihdr.push_back(2); // color type: Truecolor RGB
-    ihdr.push_back(0); // compression
-    ihdr.push_back(0); // filter
-    ihdr.push_back(0); // interlace
-    appendChunk(png, "IHDR", ihdr);
-    appendChunk(png, "IDAT", zlib_data);
-    appendChunk(png, "IEND", {});
-
-    std::ofstream out(out_png_path, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) return false;
-    out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
-    return out.good();
+    return writeRgbPng(out_png_path, width, height, filled);
 }
 
 bool AvSpatialBundleExporter::exportWalkthroughBundle(const std::string& session_dir,
@@ -298,11 +474,11 @@ bool AvSpatialBundleExporter::exportWalkthroughBundle(const std::string& session
     json << "  \"schema\": \"av_walkthrough_bundle\",\n";
     json << "  \"schema_version\": \"1.1\",\n";
     json << "  \"producer\": {\n";
-    json << "    \"app\": \"AV Scan iOS\",\n";
+    json << "    \"app\": \"AV Scan\",\n";
     json << "    \"version\": \"1.0.0\",\n";
     json << "    \"device_profile\": \"" << config.device_profile_id << "\"\n";
     json << "  },\n";
-    json << "  \"generator\": \"AV Scan iOS (Universal Mobile LiDAR-Inertial)\",\n";
+    json << "  \"generator\": \"AV Scan (Universal Sensor-Agnostic SLAM)\",\n";
     json << "  \"generated_utc\": \"" << now_utc << "\",\n";
     json << "  \"project_id\": \"" << config.project_id << "\",\n";
     json << "  \"project_name\": \"" << config.project_name << "\",\n";
@@ -345,18 +521,49 @@ bool AvSpatialBundleExporter::exportWalkthroughBundle(const std::string& session
     json << "      \"stations\": [";
 
     std::vector<PanoStationRecord> active_stations = stations;
-    if (active_stations.empty() && !trajectory.empty()) {
-        // Generate automatic primary station from initial trajectory frame
+    if ((active_stations.empty() || active_stations.size() > 24) && !trajectory.empty()) {
+        // Automatically generate virtual scan stations spaced every 3.0 m along SLAM trajectory
+        active_stations = generateVirtualStationsFromTrajectory(trajectory, 3.0, 24);
+    } else if (active_stations.size() > 24) {
+        std::vector<PanoStationRecord> sub;
+        const size_t stride = std::max<size_t>(1, active_stations.size() / 24);
+        for (size_t i = 0; i < active_stations.size() && sub.size() < 24; i += stride) {
+            sub.push_back(active_stations[i]);
+        }
+        active_stations = std::move(sub);
+    }
+    if (active_stations.empty()) {
         PanoStationRecord s0;
         s0.station_id = "st_000";
         s0.station_index = 0;
         s0.keyframe_id = 0;
-        s0.timestamp_sec = trajectory[0].timestamp_sec;
-        s0.T_world_station = trajectory[0].T_world_body;
-        s0.pano_image_relpath = "panos/pano_000.jpg";
-        s0.depth_image_relpath = "panos/pano_000_depth.png";
+        s0.timestamp_sec = trajectory.empty() ? 0.0 : trajectory[0].timestamp_sec;
+        s0.T_world_station = trajectory.empty() ? math::SE3d::Identity() : trajectory[0].T_world_body;
+        s0.pano_image_relpath = "panos/st_000.png";
+        s0.depth_image_relpath = "";
         s0.point_count = global_cloud.size();
         active_stations.push_back(s0);
+    }
+
+    // Automatically render 360° x 180° ASTM E2807 equirectangular panoramas for every virtual
+    // station that does not already have a captured camera panorama on disk (no 360° camera needed).
+    for (size_t i = 0; i < active_stations.size(); ++i) {
+        auto& st = active_stations[i];
+        if (st.station_id.empty()) {
+            st.station_id = formatStationId(i);
+        }
+        if (st.point_count == 0) {
+            st.point_count = global_cloud.size();
+        }
+        bool has_existing_pano = !st.pano_image_relpath.empty() && fs::exists(dir / st.pano_image_relpath);
+        if (!has_existing_pano) {
+            st.pano_image_relpath = "panos/" + st.station_id + ".png";
+            st.depth_image_relpath = "";
+            if (!global_cloud.empty()) {
+                renderEquirectangularPanoPng((dir / st.pano_image_relpath).string(),
+                                             global_cloud, st.T_world_station, 1024, 512);
+            }
+        }
     }
 
     for (size_t i = 0; i < active_stations.size(); ++i) {

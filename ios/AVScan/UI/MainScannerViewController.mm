@@ -742,16 +742,22 @@
 
     MainScannerViewController * __weak weakSelf = self;
 
-    [alert addAction:[UIAlertAction actionWithTitle:@"AV Spatial Bundle (Showcase & Structure v1.1)"
-                                             style:UIAlertActionStyleDefault
-                                           handler:^(UIAlertAction *action) {
-        [weakSelf performExportBundleOnly];
-    }]];
-
-    [alert addAction:[UIAlertAction actionWithTitle:@"Complete Ecosystem Package (All Formats)"
+    [alert addAction:[UIAlertAction actionWithTitle:@"Export All (PLY + E57 + AV Splat + Bundle + 360° Panos)"
                                              style:UIAlertActionStyleDefault
                                            handler:^(UIAlertAction *action) {
         [weakSelf performExportAllEcosystemFormats];
+    }]];
+
+    [alert addAction:[UIAlertAction actionWithTitle:@"AV Splat (Native 3DGS .PLY + .av.json + transforms.json)"
+                                             style:UIAlertActionStyleDefault
+                                           handler:^(UIAlertAction *action) {
+        [weakSelf performExportAvSplatOnly];
+    }]];
+
+    [alert addAction:[UIAlertAction actionWithTitle:@"AV Spatial Bundle + Virtual 360° Panos (v1.1)"
+                                             style:UIAlertActionStyleDefault
+                                           handler:^(UIAlertAction *action) {
+        [weakSelf performExportBundleOnly];
     }]];
 
     [alert addAction:[UIAlertAction actionWithTitle:@"Universal Point Cloud (.PLY)"
@@ -798,15 +804,40 @@
     }
 }
 
+- (void)performExportAvSplatOnly {
+    NSString *projDir = _bridge.activeProjectDir;
+    if (!projDir) return;
+    NSString *splatDir = [projDir stringByAppendingPathComponent:@"av_splat"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:splatDir withIntermediateDirectories:YES attributes:nil error:nil];
+    BOOL ok = [_bridge exportCurrentMapToAvSplatPackage:splatDir];
+    if (ok) {
+        NSMutableArray<NSURL *> *items = [NSMutableArray array];
+        NSArray<NSString *> *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:splatDir error:nil];
+        for (NSString *f in files) {
+            [items addObject:[NSURL fileURLWithPath:[splatDir stringByAppendingPathComponent:f]]];
+        }
+        if (items.count > 0) {
+            UIActivityViewController *shareVC = [[UIActivityViewController alloc] initWithActivityItems:items applicationActivities:nil];
+            shareVC.popoverPresentationController.sourceView = _exportBtn;
+            [self presentViewController:shareVC animated:YES completion:nil];
+        }
+    }
+}
+
 - (void)performExportAllEcosystemFormats {
     NSString *projDir = _bridge.activeProjectDir;
     if (!projDir) return;
 
-    // 1. Export Bundle & LOD0
+    // 1. Export Bundle, LOD0 & Virtual 360° Equirectangular Panos
     NSError *err = nil;
     [_bridge exportCurrentMapToSpatialBundle:projDir error:&err];
 
-    // 2. Export standard point clouds
+    // 2. Export AV Splat (Native 3DGS .PLY + .av.json + transforms.json)
+    NSString *splatDir = [projDir stringByAppendingPathComponent:@"av_splat"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:splatDir withIntermediateDirectories:YES attributes:nil error:nil];
+    [_bridge exportCurrentMapToAvSplatPackage:splatDir];
+
+    // 3. Export standard point clouds
     NSString *plyPath = [projDir stringByAppendingPathComponent:@"avscan_map.ply"];
     NSString *pcdPath = [projDir stringByAppendingPathComponent:@"avscan_map.pcd"];
     NSString *e57Path = [projDir stringByAppendingPathComponent:@"avscan_map.e57"];
@@ -823,6 +854,17 @@
     for (NSString *p in allPaths) {
         if ([[NSFileManager defaultManager] fileExistsAtPath:p]) {
             [items addObject:[NSURL fileURLWithPath:p]];
+        }
+    }
+    NSArray<NSString *> *splatFiles = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:splatDir error:nil];
+    for (NSString *f in splatFiles) {
+        [items addObject:[NSURL fileURLWithPath:[splatDir stringByAppendingPathComponent:f]]];
+    }
+    NSString *panosDir = [projDir stringByAppendingPathComponent:@"panos"];
+    NSArray<NSString *> *panoFiles = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:panosDir error:nil];
+    for (NSString *f in panoFiles) {
+        if ([f hasSuffix:@".png"] || [f hasSuffix:@".jpg"]) {
+            [items addObject:[NSURL fileURLWithPath:[panosDir stringByAppendingPathComponent:f]]];
         }
     }
 
