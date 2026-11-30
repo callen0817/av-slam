@@ -72,6 +72,7 @@ struct DesktopSensorToggles {
 struct ExtraLidarSourceConfig {
     std::string id{"lidar_2"};
     bool enabled{true};
+    bool auto_calibrate_extrinsic{true};
     std::string sensor_ip{"192.168.1.201"};
     uint16_t msop_port{6700};
     uint16_t difop_port{7789};
@@ -227,6 +228,8 @@ public:
     void addExtraLidarConfig();
     void updateExtraLidarConfig(size_t index, const ExtraLidarSourceConfig& cfg);
     void removeExtraLidarConfig(size_t index);
+    std::unordered_map<std::string, slam::LidarExtrinsicCalibStatus> lidarExtrinsicStatuses() const;
+    void resetLidarAutoCalibration(const std::string& sensor_id = "");
 
     std::vector<ExtraCameraSourceConfig> extraCameraConfigs() const;
     void addExtraCameraConfig(const std::string& camera_name);

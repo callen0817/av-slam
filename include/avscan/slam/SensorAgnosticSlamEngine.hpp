@@ -1,5 +1,6 @@
 #pragma once
 
+#include "avscan/backend/GicpVerifier.hpp"
 #include "avscan/core/Types.hpp"
 #include "avscan/sensors/GnssRtkReceiver.hpp"
 #include "avscan/sensors/IDepthProvider.hpp"
@@ -8,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace avscan {
@@ -28,6 +30,15 @@ struct ExtrinsicLidarInput {
     std::string sensor_id;
     core::LidarFrame frame;
     math::SE3d T_primary_sensor{math::SE3d::Identity()};
+    bool auto_calibrate_extrinsic{true};  // Automatically align to primary LiDAR via 12-yaw GICP on overlap!
+};
+
+struct LidarExtrinsicCalibStatus {
+    bool locked{false};
+    math::SE3d T_primary_sensor{math::SE3d::Identity()};
+    double rmse_m{0.0};
+    double overlap_ratio{0.0};
+    size_t attempts{0};
 };
 
 // Additional RGB camera input with extrinsic transform relative to the primary LiDAR/body frame
@@ -124,6 +135,10 @@ public:
     core::SlamState getCurrentState() const;
     std::vector<core::SlamState> getTrajectory() const;
     AgnosticSlamStatus getAgnosticStatus() const { return agnostic_status_; }
+    std::unordered_map<std::string, LidarExtrinsicCalibStatus> getLidarExtrinsicStatuses() const {
+        return lidar_extrinsic_calib_;
+    }
+    void resetLidarExtrinsicCalibration(const std::string& sensor_id = "");
     AvSlamEngine& coreEngine() { return core_engine_; }
     const AvSlamEngine& coreEngine() const { return core_engine_; }
 
@@ -160,6 +175,10 @@ private:
     // Geodetic ENU offset alignment
     bool has_gnss_anchor_{false};
     math::Vec3d gnss_world_offset_m_{0.0, 0.0, 0.0};
+
+    // Real-time LiDAR-to-LiDAR automatic GICP extrinsic calibrator
+    backend::GicpVerifier multi_lidar_gicp_;
+    std::unordered_map<std::string, LidarExtrinsicCalibStatus> lidar_extrinsic_calib_;
 };
 
 }  // namespace slam

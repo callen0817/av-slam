@@ -1029,11 +1029,23 @@ int main(int argc, char** argv) {
                 controller.addExtraLidarConfig();
             }
             auto lids = controller.extraLidarConfigs();
+            auto lid_calibs = controller.lidarExtrinsicStatuses();
             for (size_t i = 0; i < lids.size(); ++i) {
                 auto cfg = lids[i];
                 bool ch = false;
                 ImGui::PushID(static_cast<int>(100 + i));
                 if (ImGui::Checkbox(cfg.id.c_str(), &cfg.enabled)) ch = true;
+                ImGui::SameLine();
+                if (ImGui::Checkbox("Auto-Align (GICP)", &cfg.auto_calibrate_extrinsic)) ch = true;
+                ImGui::SameLine();
+                auto cit = lid_calibs.find(cfg.id);
+                if (cit != lid_calibs.end() && cit->second.locked) {
+                    ImGui::TextColored(ImVec4(0.29f, 0.87f, 0.50f, 1.0f), "LOCKED (RMSE %.1f mm)", cit->second.rmse_m * 1000.0);
+                    ImGui::SameLine();
+                    if (ImGui::Button("Re-Align")) controller.resetLidarAutoCalibration(cfg.id);
+                } else if (cfg.auto_calibrate_extrinsic) {
+                    ImGui::TextDisabled("Auto-aligns on overlap...");
+                }
                 ImGui::SameLine();
                 char ip_b[32]{};
                 std::strncpy(ip_b, cfg.sensor_ip.c_str(), sizeof(ip_b) - 1);

@@ -27,6 +27,7 @@ public:
     void setFrameCallback(FrameCallback cb);
 
     std::vector<std::string> enumerateCameraNames() const;
+    static std::string resolveSymbolicLinkForLabel(const std::string& display_label);
 
     bool start(int target_fps = 30);
     void stop();

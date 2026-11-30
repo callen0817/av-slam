@@ -877,6 +877,7 @@ void DesktopSessionController::slamWorkerLoop() {
                         cfg.pitch_deg * math::kDegToRad,
                         cfg.yaw_deg * math::kDegToRad));
                     inp.T_primary_sensor = math::SE3d(rot, math::Vec3d(cfg.tx, cfg.ty, cfg.tz));
+                    inp.auto_calibrate_extrinsic = cfg.auto_calibrate_extrinsic;
                     u_bundle.extra_lidar_frames.push_back(std::move(inp));
                 }
             }
@@ -1393,6 +1394,16 @@ void DesktopSessionController::removeExtraLidarConfig(size_t index) {
     if (index < extra_lidar_configs_.size()) {
         extra_lidar_configs_.erase(extra_lidar_configs_.begin() + static_cast<ptrdiff_t>(index));
     }
+}
+
+std::unordered_map<std::string, slam::LidarExtrinsicCalibStatus> DesktopSessionController::lidarExtrinsicStatuses() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return agnostic_engine_.getLidarExtrinsicStatuses();
+}
+
+void DesktopSessionController::resetLidarAutoCalibration(const std::string& sensor_id) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    agnostic_engine_.resetLidarExtrinsicCalibration(sensor_id);
 }
 
 std::vector<ExtraCameraSourceConfig> DesktopSessionController::extraCameraConfigs() const {

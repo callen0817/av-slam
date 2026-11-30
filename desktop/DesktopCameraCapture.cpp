@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cctype>
 #include <cstring>
+#include <unordered_map>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -22,6 +23,9 @@ namespace avscan {
 namespace desktop {
 
 namespace {
+
+std::mutex g_cam_path_map_mutex;
+std::unordered_map<std::string, std::string> g_label_to_unique_path;
 
 std::string toLowerCopy(const std::string& s) {
     std::string out = s;
@@ -85,8 +89,16 @@ std::string DesktopCameraCapture::statusSummary() const {
     return status_summary_;
 }
 
+std::string DesktopCameraCapture::resolveSymbolicLinkForLabel(const std::string& display_label) {
+    std::lock_guard<std::mutex> lk(g_cam_path_map_mutex);
+    auto it = g_label_to_unique_path.find(display_label);
+    return (it != g_label_to_unique_path.end()) ? it->second : "";
+}
+
 std::vector<std::string> DesktopCameraCapture::enumerateCameraNames() const {
     std::vector<std::string> names;
+    std::unordered_map<std::string, int> seen_counts;
+    std::unordered_map<std::string, std::string> new_map;
 #ifdef _WIN32
     HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION);
@@ -98,10 +110,22 @@ std::vector<std::string> DesktopCameraCapture::enumerateCameraNames() const {
         if (SUCCEEDED(MFEnumDeviceSources(attrs, &devices, &count))) {
             for (UINT32 i = 0; i < count; ++i) {
                 wchar_t* fname = nullptr;
-                UINT32 flen = 0;
+                wchar_t* slink = nullptr;
+                UINT32 flen = 0, slen = 0;
+                std::string friendly, sym;
                 if (SUCCEEDED(devices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &fname, &flen))) {
-                    names.push_back(wideToUtf8(fname));
+                    friendly = wideToUtf8(fname);
                     CoTaskMemFree(fname);
+                }
+                if (SUCCEEDED(devices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &slink, &slen))) {
+                    sym = wideToUtf8(slink);
+                    CoTaskMemFree(slink);
+                }
+                if (!friendly.empty()) {
+                    int port_idx = ++seen_counts[friendly];
+                    std::string label = friendly + " [USB #" + std::to_string(port_idx) + "]";
+                    names.push_back(label);
+                    if (!sym.empty()) new_map[label] = sym;
                 }
                 devices[i]->Release();
             }
@@ -112,17 +136,25 @@ std::vector<std::string> DesktopCameraCapture::enumerateCameraNames() const {
     MFShutdown();
     if (SUCCEEDED(hrCom)) CoUninitialize();
 #elif defined(__linux__)
-    for (int i = 0; i < 12; ++i) {
+    for (int i = 0; i < 16; ++i) {
         std::string dev = "/dev/video" + std::to_string(i);
         int fd = ::open(dev.c_str(), O_RDWR | O_NONBLOCK);
         if (fd < 0) continue;
         v4l2_capability cap{};
         if (::ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0 && (cap.capabilities & V4L2_CAP_VIDEO_CAPTURE)) {
-            names.push_back(std::string(reinterpret_cast<const char*>(cap.card)) + " (" + dev + ")");
+            std::string card(reinterpret_cast<const char*>(cap.card));
+            int port_idx = ++seen_counts[card];
+            std::string label = card + " [USB #" + std::to_string(port_idx) + " · " + dev + "]";
+            names.push_back(label);
+            new_map[label] = dev;
         }
         ::close(fd);
     }
 #endif
+    {
+        std::lock_guard<std::mutex> lk(g_cam_path_map_mutex);
+        g_label_to_unique_path = std::move(new_map);
+    }
     return names;
 }
 
@@ -175,9 +207,15 @@ void DesktopCameraCapture::captureLoop() {
     if (SUCCEEDED(MFCreateAttributes(&attrs, 1))) {
         attrs->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
         if (SUCCEEDED(MFEnumDeviceSources(attrs, &devices, &count)) && count > 0) {
-            // Score every enumerated UVC camera so Orbbec Gemini 336L RGB / Color always beats Depth/IR/Front
-            auto scoreCameraName = [&](const std::string& rawName) -> int {
-                if (!exact_override.empty() && rawName == exact_override) {
+            const std::string target_sym = resolveSymbolicLinkForLabel(exact_override);
+            // Score every enumerated UVC camera so unique USB path matches 100% identically,
+            // and auto-select prefers Orbbec Gemini 336L RGB / Color over Depth/IR/Front
+            auto scoreCameraName = [&](const std::string& rawName, const std::string& symLink) -> int {
+                if (!target_sym.empty() && symLink == target_sym) {
+                    return 200000;
+                }
+                if (!exact_override.empty() &&
+                    (rawName == exact_override || exact_override.rfind(rawName + " [USB #", 0) == 0)) {
                     return 100000;
                 }
                 std::string nl = toLowerCopy(rawName);
@@ -204,17 +242,22 @@ void DesktopCameraCapture::captureLoop() {
             std::string chosen_name;
             for (UINT32 i = 0; i < count; ++i) {
                 wchar_t* fname = nullptr;
-                UINT32 flen = 0;
-                std::string n;
+                wchar_t* slink = nullptr;
+                UINT32 flen = 0, slen = 0;
+                std::string n, sym;
                 if (SUCCEEDED(devices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &fname, &flen))) {
                     n = wideToUtf8(fname);
                     CoTaskMemFree(fname);
                 }
-                int sc = scoreCameraName(n);
+                if (SUCCEEDED(devices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &slink, &slen))) {
+                    sym = wideToUtf8(slink);
+                    CoTaskMemFree(slink);
+                }
+                int sc = scoreCameraName(n, sym);
                 if (sc > best_score) {
                     best_score = sc;
                     chosen = i;
-                    chosen_name = n;
+                    chosen_name = exact_override.empty() ? n : exact_override;
                 }
             }
             if (SUCCEEDED(devices[chosen]->ActivateObject(IID_PPV_ARGS(&source)))) {

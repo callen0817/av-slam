@@ -174,7 +174,24 @@ std::vector<TrackedFeature> trackSparseFeaturesLK(const core::RgbFrame& prev_rgb
 
 SensorAgnosticSlamEngine::SensorAgnosticSlamEngine(const AvSlamConfig& config)
     : core_engine_(config) {
+    backend::GicpVerificationConfig gcfg;
+    gcfg.voxel_resolution_m = 0.35;
+    gcfg.max_correspondence_dist_m = 0.35;
+    gcfg.max_iterations = 20;
+    gcfg.min_inlier_overlap_ratio = 0.35;
+    gcfg.max_fitness_rmse_m = 0.08;
+    gcfg.max_source_points = 3000;
+    gcfg.allow_centroid_fallback = false;
+    multi_lidar_gicp_ = backend::GicpVerifier(gcfg);
     reset();
+}
+
+void SensorAgnosticSlamEngine::resetLidarExtrinsicCalibration(const std::string& sensor_id) {
+    if (sensor_id.empty()) {
+        lidar_extrinsic_calib_.clear();
+    } else {
+        lidar_extrinsic_calib_.erase(sensor_id);
+    }
 }
 
 void SensorAgnosticSlamEngine::setSensorRigConfig(const sensors::GenericSensorRigConfig& rig) {
@@ -206,6 +223,7 @@ void SensorAgnosticSlamEngine::reset() {
     last_depth_rgb_ts_ = 0.0;
     has_gnss_anchor_ = false;
     gnss_world_offset_m_ = {0.0, 0.0, 0.0};
+    lidar_extrinsic_calib_.clear();
 }
 
 std::string SensorAgnosticSlamEngine::describeChannelMask(uint32_t mask) {
@@ -510,13 +528,53 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
             sync_bundle.lidar_frame.timestamp_start_sec = bundle.timestamp_sec;
             sync_bundle.lidar_frame.timestamp_end_sec = bundle.timestamp_sec;
         }
-        // Multi-LiDAR Fusion: transform each auxiliary LiDAR's points into the primary LiDAR/body frame
+        // Multi-LiDAR Fusion + Real-Time Automatic LiDAR-to-LiDAR GICP Auto-Calibration:
+        // Automatically finds overlapping points between Secondary LiDAR and Primary LiDAR,
+        // locks T_primary_sensor via 12-yaw coarse-to-fine GICP, and fuses sweeps cleanly!
         for (const auto& ex : bundle.extra_lidar_frames) {
             if (ex.frame.points.empty()) continue;
+            math::SE3d T_use = ex.T_primary_sensor;
+
+            if (has_primary_lidar && ex.auto_calibrate_extrinsic && !ex.sensor_id.empty()) {
+                auto& cal = lidar_extrinsic_calib_[ex.sensor_id];
+                if (!cal.locked && sync_bundle.lidar_frame.points.size() >= 200 && ex.frame.points.size() >= 200) {
+                    cal.attempts++;
+                    std::vector<math::SE3d> guesses;
+                    guesses.push_back(ex.T_primary_sensor);
+                    for (int k = 0; k < 12; ++k) {
+                        double yaw = static_cast<double>(k) * (3.14159265358979323846 / 6.0);
+                        guesses.push_back(math::SE3d(math::SO3d::exp(math::Vec3d(0.0, 0.0, yaw)), ex.T_primary_sensor.t));
+                    }
+                    backend::GicpVerificationResult best_ver{};
+                    double best_score = 1e9;
+                    for (const auto& g : guesses) {
+                        auto ver = multi_lidar_gicp_.verifyLoopConstraint(
+                            ex.frame.points, sync_bundle.lidar_frame.points, g);
+                        if (ver.verified && ver.fitness_rmse_m <= 0.08 && ver.inlier_overlap_ratio >= 0.35) {
+                            double sc = ver.fitness_rmse_m / std::max(0.1, ver.inlier_overlap_ratio);
+                            if (sc < best_score) {
+                                best_score = sc;
+                                best_ver = ver;
+                                if (ver.fitness_rmse_m <= 0.04 && ver.inlier_overlap_ratio >= 0.55) break;
+                            }
+                        }
+                    }
+                    if (best_ver.verified) {
+                        cal.T_primary_sensor = best_ver.T_target_source;
+                        cal.rmse_m = best_ver.fitness_rmse_m;
+                        cal.overlap_ratio = best_ver.inlier_overlap_ratio;
+                        cal.locked = true;
+                    }
+                }
+                if (cal.locked) {
+                    T_use = cal.T_primary_sensor;
+                }
+            }
+
             sync_bundle.lidar_frame.points.reserve(sync_bundle.lidar_frame.points.size() + ex.frame.points.size());
             for (const auto& pt : ex.frame.points) {
                 core::LidarPointXYZIRT tp = pt;
-                math::Vec3d p_prim = ex.T_primary_sensor.transform(math::Vec3d(pt.x, pt.y, pt.z));
+                math::Vec3d p_prim = T_use.transform(math::Vec3d(pt.x, pt.y, pt.z));
                 tp.x = p_prim.x; tp.y = p_prim.y; tp.z = p_prim.z;
                 sync_bundle.lidar_frame.points.push_back(tp);
             }
