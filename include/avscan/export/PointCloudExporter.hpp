@@ -40,6 +40,19 @@ public:
 
     // Computes Castagnoli CRC-32C (polynomial 0x1EDC6F41, reflected 0x82F63B78) used by ASTM E2807-11 E57 pages
     static uint32_t computeE57Crc32c(const uint8_t* data, size_t len);
+
+    // Native 3D Gaussian Splatting (3DGS) binary PLY export (SH DC color, logit opacity, log-scales, unit quaternion)
+    // Compatible out-of-the-box with AV Splat, SuperSplat, Nerfstudio, and standard 3DGS viewers.
+    static bool exportToGaussianSplatPly(const std::string& file_path,
+                                         const std::vector<core::LidarPointXYZIRT>& points,
+                                         float default_splat_radius_m = 0.018f);
+
+    // Full AV Splat / 3DGS training & viewer package: writes <base>_gsplat.ply + transforms.json (camera poses & intrinsics)
+    static bool exportAvSplatPackage(const std::string& output_dir,
+                                     const std::string& scan_name,
+                                     const std::vector<core::LidarPointXYZIRT>& points,
+                                     const std::vector<core::KeyframeSubmap>& submaps,
+                                     const core::CameraIntrinsics& intrinsics);
 };
 
 }  // namespace exporters

@@ -519,5 +519,121 @@ bool PointCloudExporter::readFromE57(const std::string& file_path,
     return out_points.size() == total_records;
 }
 
+bool PointCloudExporter::exportToGaussianSplatPly(const std::string& file_path,
+                                                  const std::vector<core::LidarPointXYZIRT>& points,
+                                                  float default_splat_radius_m) {
+    if (points.empty()) return false;
+    std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return false;
+
+    // Standard 3D Gaussian Splatting binary PLY header (readable by AV Splat, SuperSplat, Nerfstudio, etc.)
+    out << "ply\n"
+        << "format binary_little_endian 1.0\n"
+        << "comment Generated natively by AV Scan (AV SLAM) for AV Splat 3DGS\n"
+        << "element vertex " << points.size() << "\n"
+        << "property float x\n"
+        << "property float y\n"
+        << "property float z\n"
+        << "property float nx\n"
+        << "property float ny\n"
+        << "property float nz\n"
+        << "property float f_dc_0\n"
+        << "property float f_dc_1\n"
+        << "property float f_dc_2\n"
+        << "property float opacity\n"
+        << "property float scale_0\n"
+        << "property float scale_1\n"
+        << "property float scale_2\n"
+        << "property float rot_0\n"
+        << "property float rot_1\n"
+        << "property float rot_2\n"
+        << "property float rot_3\n"
+        << "end_header\n";
+
+    constexpr float kShC0 = 0.28209479177387814f;
+    const float log_scale = std::log(std::max(0.003f, default_splat_radius_m));
+    const float logit_opacity = 2.2f;  // sigmoid(2.2) ~= 0.90
+
+    struct GsplatVertex {
+        float x, y, z;
+        float nx, ny, nz;
+        float f_dc_0, f_dc_1, f_dc_2;
+        float opacity;
+        float scale_0, scale_1, scale_2;
+        float rot_0, rot_1, rot_2, rot_3;
+    };
+
+    for (const auto& p : points) {
+        GsplatVertex v{};
+        v.x = static_cast<float>(p.x);
+        v.y = static_cast<float>(p.y);
+        v.z = static_cast<float>(p.z);
+        v.nx = 0.0f; v.ny = 0.0f; v.nz = 1.0f;
+        const float r = p.colorized ? (static_cast<float>(p.r) / 255.0f) : std::clamp(p.intensity / 255.0f, 0.15f, 0.90f);
+        const float g = p.colorized ? (static_cast<float>(p.g) / 255.0f) : r;
+        const float b = p.colorized ? (static_cast<float>(p.b) / 255.0f) : r;
+        v.f_dc_0 = (r - 0.5f) / kShC0;
+        v.f_dc_1 = (g - 0.5f) / kShC0;
+        v.f_dc_2 = (b - 0.5f) / kShC0;
+        v.opacity = logit_opacity;
+        v.scale_0 = log_scale;
+        v.scale_1 = log_scale;
+        v.scale_2 = log_scale;
+        v.rot_0 = 1.0f; v.rot_1 = 0.0f; v.rot_2 = 0.0f; v.rot_3 = 0.0f;
+        out.write(reinterpret_cast<const char*>(&v), sizeof(v));
+    }
+    return out.good();
+}
+
+bool PointCloudExporter::exportAvSplatPackage(const std::string& output_dir,
+                                              const std::string& scan_name,
+                                              const std::vector<core::LidarPointXYZIRT>& points,
+                                              const std::vector<core::KeyframeSubmap>& submaps,
+                                              const core::CameraIntrinsics& intrinsics) {
+    if (output_dir.empty() || points.empty()) return false;
+    std::string base = scan_name.empty() ? "av_scan" : scan_name;
+    std::string ply_path = output_dir + "/" + base + "_gsplat.ply";
+    if (!exportToGaussianSplatPly(ply_path, points, 0.018f)) return false;
+
+    std::ofstream tf(output_dir + "/transforms.json", std::ios::trunc);
+    if (!tf.is_open()) return false;
+    const int w = (intrinsics.width > 0) ? intrinsics.width : 1280;
+    const int h = (intrinsics.height > 0) ? intrinsics.height : 720;
+    const double fx = (intrinsics.fx > 10.0) ? intrinsics.fx : (w * 0.78);
+    const double fy = (intrinsics.fy > 10.0) ? intrinsics.fy : fx;
+    const double cx = (intrinsics.cx > 1.0) ? intrinsics.cx : (w * 0.5);
+    const double cy = (intrinsics.cy > 1.0) ? intrinsics.cy : (h * 0.5);
+
+    tf << "{\n"
+       << "  \"format\": \"AV_SPLAT_3DGS_V1\",\n"
+       << "  \"ply_file_path\": \"" << base << "_gsplat.ply\",\n"
+       << "  \"fl_x\": " << fx << ",\n"
+       << "  \"fl_y\": " << fy << ",\n"
+       << "  \"cx\": " << cx << ",\n"
+       << "  \"cy\": " << cy << ",\n"
+       << "  \"w\": " << w << ",\n"
+       << "  \"h\": " << h << ",\n"
+       << "  \"frames\": [\n";
+    for (size_t i = 0; i < submaps.size(); ++i) {
+        const auto& sm = submaps[i];
+        const auto c0 = sm.T_world_keyframe.so3 * math::Vec3d(1.0, 0.0, 0.0);
+        const auto c1 = sm.T_world_keyframe.so3 * math::Vec3d(0.0, 1.0, 0.0);
+        const auto c2 = sm.T_world_keyframe.so3 * math::Vec3d(0.0, 0.0, 1.0);
+        const auto& t = sm.T_world_keyframe.t;
+        tf << "    {\n"
+           << "      \"file_path\": \"frames/kf_" << sm.keyframe_id << ".jpg\",\n"
+           << "      \"timestamp_sec\": " << sm.timestamp_sec << ",\n"
+           << "      \"transform_matrix\": [\n"
+           << "        [" << c0.x << ", " << c1.x << ", " << c2.x << ", " << t.x << "],\n"
+           << "        [" << c0.y << ", " << c1.y << ", " << c2.y << ", " << t.y << "],\n"
+           << "        [" << c0.z << ", " << c1.z << ", " << c2.z << ", " << t.z << "],\n"
+           << "        [0.0, 0.0, 0.0, 1.0]\n"
+           << "      ]\n"
+           << "    }" << ((i + 1 < submaps.size()) ? "," : "") << "\n";
+    }
+    tf << "  ]\n}\n";
+    return tf.good();
+}
+
 }  // namespace exporters
 }  // namespace avscan

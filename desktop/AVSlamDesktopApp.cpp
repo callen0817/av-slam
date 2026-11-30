@@ -1141,6 +1141,11 @@ int main(int argc, char** argv) {
             ImGui::Begin("Export AV Ecosystem Package", &show_export_modal, ImGuiWindowFlags_AlwaysAutoResize);
             std::string dir = controller.activeScanDir();
             ImGui::Text("Output Directory: %s", dir.c_str());
+            if (ImGui::Button("Export AV Splat (Native 3DGS .PLY + transforms.json)")) {
+                std::string sdir = (std::filesystem::path(dir) / "av_splat").string();
+                bool ok = controller.exportAvSplatPackage(sdir);
+                export_status = ok ? "Exported AV Splat 3DGS package!" : "AV Splat export failed.";
+            }
             if (ImGui::Button("Export AV Spatial Bundle v1.1")) {
                 bool ok = controller.exportSpatialBundle(dir);
                 export_status = ok ? "Exported Spatial Bundle!" : "Bundle export failed.";

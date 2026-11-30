@@ -180,10 +180,12 @@ public:
     double terrestrialAccumulationProgress() const;
     terrestrial::TerrestrialCaptureState currentTerrestrialCaptureState() const;
 
-    // Exports
+    // Exports (Point Cloud, ASTM E57, AV Spatial Bundle & Native 3DGS / AV Splat)
     bool exportPly(const std::string& path);
     bool exportPcd(const std::string& path);
     bool exportE57(const std::string& path);
+    bool exportGaussianSplatPly(const std::string& path);
+    bool exportAvSplatPackage(const std::string& output_dir);
     bool exportSpatialBundle(const std::string& output_dir);
 
     // Collaborative SLAM (C-SLAM) — Interoperates with iOS AV SLAM, AV Scan iOS, Jetson & Windows

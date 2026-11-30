@@ -1023,6 +1023,13 @@ bool DesktopSessionController::saveAndRefineSession() {
         std::string base = active_scan_id_.empty() ? ("scan_" + timestampStamp()) : active_scan_id_;
         exporters::PointCloudExporter::exportToPly(
             (fs::path(active_scan_dir_) / (base + ".ply")).string(), cached_global_cloud_, true);
+        // Default native 3D Gaussian Splatting (AV Splat) export alongside every saved scan!
+        fs::path splat_dir = fs::path(active_scan_dir_) / "av_splat";
+        std::error_code ec;
+        fs::create_directories(splat_dir, ec);
+        exporters::PointCloudExporter::exportAvSplatPackage(
+            splat_dir.string(), base, cached_global_cloud_, pose_graph_.getSubmaps(),
+            core::DeviceProfileRegistry::instance().activeProfile().default_intrinsics);
     }
     current_scan_used_ = true;
     return ok;
@@ -1114,6 +1121,21 @@ bool DesktopSessionController::exportPcd(const std::string& path) {
 bool DesktopSessionController::exportE57(const std::string& path) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     return exporters::PointCloudExporter::exportToE57(path, cached_global_cloud_);
+}
+
+bool DesktopSessionController::exportGaussianSplatPly(const std::string& path) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return exporters::PointCloudExporter::exportToGaussianSplatPly(path, cached_global_cloud_, 0.018f);
+}
+
+bool DesktopSessionController::exportAvSplatPackage(const std::string& output_dir) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    std::error_code ec;
+    fs::create_directories(output_dir, ec);
+    std::string base = active_scan_id_.empty() ? "av_scan" : active_scan_id_;
+    return exporters::PointCloudExporter::exportAvSplatPackage(
+        output_dir, base, cached_global_cloud_, pose_graph_.getSubmaps(),
+        core::DeviceProfileRegistry::instance().activeProfile().default_intrinsics);
 }
 
 bool DesktopSessionController::exportSpatialBundle(const std::string& output_dir) {
