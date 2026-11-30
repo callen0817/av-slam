@@ -228,10 +228,10 @@ bool AiryUdpReceiver::replayRawFile(const std::string& raw_file_path,
 void AiryUdpReceiver::receiveLoop() {
 #if defined(_WIN32)
     using SockType = SOCKET;
-    constexpr SockType kInvalidSock = INVALID_SOCKET;
+    static constexpr SockType kInvalidSock = INVALID_SOCKET;
 #else
     using SockType = int;
-    constexpr SockType kInvalidSock = -1;
+    static constexpr SockType kInvalidSock = -1;
 #endif
 
     auto openUdpSocket = [](uint16_t port) -> SockType {
