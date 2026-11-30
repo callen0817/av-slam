@@ -69,6 +69,25 @@ struct DesktopSensorToggles {
     SensorSelectionMode gnss_mode{SensorSelectionMode::AUTO};
 };
 
+struct ExtraLidarSourceConfig {
+    std::string id{"lidar_2"};
+    bool enabled{true};
+    std::string sensor_ip{"192.168.1.201"};
+    uint16_t msop_port{6700};
+    uint16_t difop_port{7789};
+    uint16_t imu_port{6689};
+    double tx{0.0}, ty{0.0}, tz{0.0};
+    double roll_deg{0.0}, pitch_deg{0.0}, yaw_deg{0.0};
+};
+
+struct ExtraCameraSourceConfig {
+    std::string id{"cam_2"};
+    bool enabled{true};
+    std::string camera_name;
+    double tx{0.0}, ty{0.0}, tz{0.0};
+    double roll_deg{0.0}, pitch_deg{0.0}, yaw_deg{180.0};
+};
+
 struct DesktopProjectSummary {
     std::string id;
     std::string name;
@@ -187,6 +206,17 @@ public:
     void setImuSelection(SensorSelectionMode mode, const std::string& imu_id = "");
     void setGnssSelection(SensorSelectionMode mode) { sensor_toggles_.gnss_mode = mode; }
 
+    // Multi-LiDAR & Multi-Camera Array Configuration
+    std::vector<ExtraLidarSourceConfig> extraLidarConfigs() const;
+    void addExtraLidarConfig();
+    void updateExtraLidarConfig(size_t index, const ExtraLidarSourceConfig& cfg);
+    void removeExtraLidarConfig(size_t index);
+
+    std::vector<ExtraCameraSourceConfig> extraCameraConfigs() const;
+    void addExtraCameraConfig(const std::string& camera_name);
+    void updateExtraCameraConfig(size_t index, const ExtraCameraSourceConfig& cfg);
+    void removeExtraCameraConfig(size_t index);
+
     // Hardware Auto-Detector, Online Capability Lookup & SDK Provisioner
     void refreshDetectedHardware();
     std::vector<sensors::DetectedHardwareDevice> detectedHardwareDevices() const { return hw_manager_.detectedDevices(); }
@@ -275,6 +305,16 @@ private:
     std::deque<sensors::DepthFrame> standalone_depth_queue_;
     std::deque<core::ImuMeasurement> standalone_imu_queue_;
     std::optional<sensors::GnssRtkMeasurement> pending_gnss_fix_;
+
+    // Multi-LiDAR & Multi-Camera runtime slots
+    mutable std::mutex multi_sensor_mutex_;
+    std::vector<ExtraLidarSourceConfig> extra_lidar_configs_;
+    std::vector<std::unique_ptr<sensors::AiryUdpReceiver>> extra_lidar_receivers_;
+    std::unordered_map<std::string, core::LidarFrame> extra_lidar_latest_;
+
+    std::vector<ExtraCameraSourceConfig> extra_camera_configs_;
+    std::vector<std::unique_ptr<DesktopCameraCapture>> extra_camera_captures_;
+    std::unordered_map<std::string, core::RgbFrame> extra_camera_latest_;
     double last_lidar_arrival_sec_{0.0};
     uint64_t universal_seq_id_{0};
 

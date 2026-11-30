@@ -466,14 +466,49 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
     sync_bundle.has_valid_imu_coverage = (bundle.imu_measurements.size() >= 2);
     sync_bundle.rgb_frame = bundle.rgb_frame;
 
-    const bool has_lidar = (bundle.lidar_frame.has_value() && !bundle.lidar_frame->points.empty());
+    const bool has_primary_lidar = (bundle.lidar_frame.has_value() && !bundle.lidar_frame->points.empty());
+    size_t lidar_count = has_primary_lidar ? 1 : 0;
+    for (const auto& ex : bundle.extra_lidar_frames) {
+        if (!ex.frame.points.empty()) lidar_count++;
+    }
+    size_t cam_count = (bundle.rgb_frame.has_value() && !bundle.rgb_frame->rgb_bytes.empty()) ? 1 : 0;
+    for (const auto& ex : bundle.extra_rgb_frames) {
+        if (!ex.frame.rgb_bytes.empty()) cam_count++;
+    }
+    agnostic_status_.active_lidar_count = lidar_count;
+    agnostic_status_.active_camera_count = cam_count;
+    if (lidar_count > 1 || cam_count > 1) {
+        std::string multi = agnostic_status_.mode_summary;
+        if (lidar_count > 1) multi += " [LiDAR x" + std::to_string(lidar_count) + "]";
+        if (cam_count > 1)   multi += " [Cam x" + std::to_string(cam_count) + "]";
+        agnostic_status_.mode_summary = multi;
+    }
+
+    const bool has_lidar = (lidar_count > 0);
     bool has_geometry = false;
 
     if (has_lidar) {
         // CRITICAL: When metric 360-deg LiDAR (Airy/Livox/Ouster) is present, keep LiDAR geometry
         // 100% pure for AvSlamEngine ICP so noisy/uncalibrated narrow-FOV depth camera frames
         // NEVER poison LiDAR pose estimation or create double-wall ghosting!
-        sync_bundle.lidar_frame = bundle.lidar_frame.value();
+        if (has_primary_lidar) {
+            sync_bundle.lidar_frame = bundle.lidar_frame.value();
+        } else {
+            sync_bundle.lidar_frame.frame_id = bundle.sequence_id;
+            sync_bundle.lidar_frame.timestamp_start_sec = bundle.timestamp_sec;
+            sync_bundle.lidar_frame.timestamp_end_sec = bundle.timestamp_sec;
+        }
+        // Multi-LiDAR Fusion: transform each auxiliary LiDAR's points into the primary LiDAR/body frame
+        for (const auto& ex : bundle.extra_lidar_frames) {
+            if (ex.frame.points.empty()) continue;
+            sync_bundle.lidar_frame.points.reserve(sync_bundle.lidar_frame.points.size() + ex.frame.points.size());
+            for (const auto& pt : ex.frame.points) {
+                core::LidarPointXYZIRT tp = pt;
+                math::Vec3d p_prim = ex.T_primary_sensor.transform(math::Vec3d(pt.x, pt.y, pt.z));
+                tp.x = p_prim.x; tp.y = p_prim.y; tp.z = p_prim.z;
+                sync_bundle.lidar_frame.points.push_back(tp);
+            }
+        }
         has_geometry = true;
         if (active_depth.has_value() && active_depth->valid()) {
             agnostic_status_.depth_frames_fused++;
@@ -554,6 +589,31 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
                     out_world_frame.points.clear();
                     out_metrics.keyframe_emitted = false;
                     return false;
+                }
+            }
+            // Multi-Camera Colorization: colorize any points outside the primary camera's FOV
+            // using auxiliary cameras in bundle.extra_rgb_frames (360-deg multi-cam coverage!)
+            if (!bundle.extra_rgb_frames.empty() && out_body_frame.points.size() == out_world_frame.points.size()) {
+                for (const auto& ex_cam : bundle.extra_rgb_frames) {
+                    const auto& rgb = ex_cam.frame;
+                    const int cw = rgb.intrinsics.width;
+                    const int ch = rgb.intrinsics.height;
+                    if (cw <= 0 || ch <= 0 || rgb.rgb_bytes.size() < static_cast<size_t>(cw * ch * 3)) continue;
+                    for (size_t i = 0; i < out_body_frame.points.size(); ++i) {
+                        if (out_world_frame.points[i].colorized) continue;
+                        const auto& pb = out_body_frame.points[i];
+                        math::Vec3d pc = ex_cam.T_cam_lidar.transform(math::Vec3d(pb.x, pb.y, pb.z));
+                        if (pc.z < 0.25 || pc.z > 25.0) continue;
+                        math::Vec2d uv = rgb.intrinsics.project(pc, false);
+                        int u = static_cast<int>(std::round(uv.x));
+                        int v = static_cast<int>(std::round(uv.y));
+                        if (u < 2 || v < 2 || u >= cw - 2 || v >= ch - 2) continue;
+                        size_t ridx = static_cast<size_t>((v * cw + u) * 3);
+                        out_body_frame.points[i].r = out_world_frame.points[i].r = rgb.rgb_bytes[ridx + 0];
+                        out_body_frame.points[i].g = out_world_frame.points[i].g = rgb.rgb_bytes[ridx + 1];
+                        out_body_frame.points[i].b = out_world_frame.points[i].b = rgb.rgb_bytes[ridx + 2];
+                        out_body_frame.points[i].colorized = out_world_frame.points[i].colorized = true;
+                    }
                 }
             }
             agnostic_status_.frames_processed++;

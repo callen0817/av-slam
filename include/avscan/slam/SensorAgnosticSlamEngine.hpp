@@ -23,23 +23,48 @@ enum SensorChannelMask : uint32_t {
     SENSOR_GNSS_RTK     = 1u << 4
 };
 
+// Additional LiDAR sensor input with extrinsic transform into the primary LiDAR/body frame
+struct ExtrinsicLidarInput {
+    std::string sensor_id;
+    core::LidarFrame frame;
+    math::SE3d T_primary_sensor{math::SE3d::Identity()};
+};
+
+// Additional RGB camera input with extrinsic transform relative to the primary LiDAR/body frame
+struct ExtrinsicRgbInput {
+    std::string sensor_id;
+    core::RgbFrame frame;
+    math::SE3d T_cam_lidar{math::SE3d::Identity()};
+};
+
 // Universal sensor-agnostic input bundle: populate whichever sensors are connected.
+// Supports single OR multiple LiDARs and single OR multiple RGB cameras simultaneously.
 struct UniversalSensorBundle {
     uint64_t sequence_id{0};
     double timestamp_sec{0.0};
     std::optional<core::LidarFrame> lidar_frame;
+    std::vector<ExtrinsicLidarInput> extra_lidar_frames;
     std::optional<sensors::DepthFrame> depth_frame;
     std::optional<core::RgbFrame> rgb_frame;
+    std::vector<ExtrinsicRgbInput> extra_rgb_frames;
     std::vector<core::ImuMeasurement> imu_measurements;
     std::optional<sensors::GnssRtkMeasurement> gnss_fix;
 
     uint32_t activeChannelMask() const {
         uint32_t m = SENSOR_NONE;
-        if (lidar_frame.has_value() && !lidar_frame->points.empty()) m |= SENSOR_LIDAR;
-        if (depth_frame.has_value() && depth_frame->valid())         m |= SENSOR_DEPTH_CAMERA;
-        if (rgb_frame.has_value() && !rgb_frame->gray_bytes.empty()) m |= SENSOR_RGB_CAMERA;
-        if (!imu_measurements.empty())                               m |= SENSOR_IMU;
-        if (gnss_fix.has_value() && gnss_fix->valid)                 m |= SENSOR_GNSS_RTK;
+        bool has_extra_lidar = false;
+        for (const auto& ex : extra_lidar_frames) {
+            if (!ex.frame.points.empty()) { has_extra_lidar = true; break; }
+        }
+        bool has_extra_rgb = false;
+        for (const auto& ex : extra_rgb_frames) {
+            if (!ex.frame.gray_bytes.empty() || !ex.frame.rgb_bytes.empty()) { has_extra_rgb = true; break; }
+        }
+        if ((lidar_frame.has_value() && !lidar_frame->points.empty()) || has_extra_lidar) m |= SENSOR_LIDAR;
+        if (depth_frame.has_value() && depth_frame->valid())                               m |= SENSOR_DEPTH_CAMERA;
+        if ((rgb_frame.has_value() && !rgb_frame->gray_bytes.empty()) || has_extra_rgb)    m |= SENSOR_RGB_CAMERA;
+        if (!imu_measurements.empty())                                                     m |= SENSOR_IMU;
+        if (gnss_fix.has_value() && gnss_fix->valid)                                       m |= SENSOR_GNSS_RTK;
         return m;
     }
 };
@@ -47,6 +72,8 @@ struct UniversalSensorBundle {
 struct AgnosticSlamStatus {
     uint32_t active_channels{SENSOR_NONE};
     std::string mode_summary{"IDLE"};
+    size_t active_lidar_count{0};
+    size_t active_camera_count{0};
     bool gnss_rtk_locked{false};
     sensors::GnssFixQuality latest_gnss_quality{sensors::GnssFixQuality::INVALID};
     size_t frames_processed{0};

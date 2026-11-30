@@ -193,6 +193,7 @@ int main(int argc, char** argv) {
     bool show_export_modal = false;
     bool show_hardware_window = controller.hasPendingHardwareOptimization();
     bool show_gcp_window = false;
+    bool show_multi_rig_window = false;
     bool gcp_pick_mode = false;
     char gcp_csv_path[256] = "civil_control.csv";
     char tie_scan_dir[256] = "";
@@ -464,6 +465,10 @@ int main(int argc, char** argv) {
                     if (ImGui::MenuItem("None (Off)", nullptr, tog.lidar_mode == avscan::desktop::SensorSelectionMode::DISABLED_NONE)) {
                         controller.setLidarSelection(avscan::desktop::SensorSelectionMode::DISABLED_NONE);
                     }
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Multi-LiDAR / Multi-Camera Array...")) {
+                        show_multi_rig_window = true;
+                    }
                     ImGui::EndMenu();
                 }
 
@@ -480,6 +485,10 @@ int main(int argc, char** argv) {
                         if (ImGui::MenuItem(cname.c_str(), nullptr, sel)) {
                             controller.setRgbSelection(avscan::desktop::SensorSelectionMode::ENABLED_SPECIFIC, cname);
                         }
+                    }
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Multi-Camera Array (Add Secondary Cams)...")) {
+                        show_multi_rig_window = true;
                     }
                     ImGui::EndMenu();
                 }
@@ -986,6 +995,83 @@ int main(int argc, char** argv) {
             if (ImGui::Button("Check Tie-Point Align")) {
                 auto r = controller.alignOtherScanByTiePoints(tie_scan_dir);
                 gcp_status = r.message;
+            }
+            ImGui::End();
+        }
+
+        // Multi-LiDAR & Multi-Camera Array Manager Window
+        if (show_multi_rig_window) {
+            ImGui::Begin("Multi-LiDAR & Multi-Camera Rig Array", &show_multi_rig_window, ImGuiWindowFlags_AlwaysAutoResize);
+            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "SECONDARY LiDAR SENSORS (Fused into Primary Sweep)");
+            if (ImGui::Button("+ Add Secondary LiDAR")) {
+                controller.addExtraLidarConfig();
+            }
+            auto lids = controller.extraLidarConfigs();
+            for (size_t i = 0; i < lids.size(); ++i) {
+                auto cfg = lids[i];
+                bool ch = false;
+                ImGui::PushID(static_cast<int>(100 + i));
+                if (ImGui::Checkbox(cfg.id.c_str(), &cfg.enabled)) ch = true;
+                ImGui::SameLine();
+                char ip_b[32]{};
+                std::strncpy(ip_b, cfg.sensor_ip.c_str(), sizeof(ip_b) - 1);
+                ImGui::SetNextItemWidth(115);
+                if (ImGui::InputText("IP", ip_b, sizeof(ip_b))) { cfg.sensor_ip = ip_b; ch = true; }
+                ImGui::SameLine();
+                int mp = cfg.msop_port, dp = cfg.difop_port;
+                ImGui::SetNextItemWidth(65);
+                if (ImGui::InputInt("MSOP", &mp, 0)) { cfg.msop_port = static_cast<uint16_t>(std::clamp(mp, 1, 65535)); ch = true; }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(65);
+                if (ImGui::InputInt("DIFOP", &dp, 0)) { cfg.difop_port = static_cast<uint16_t>(std::clamp(dp, 1, 65535)); ch = true; }
+                ImGui::SameLine();
+                if (ImGui::Button("Remove")) { controller.removeExtraLidarConfig(i); ImGui::PopID(); break; }
+
+                double tr[3] = {cfg.tx, cfg.ty, cfg.tz};
+                double rpy[3] = {cfg.roll_deg, cfg.pitch_deg, cfg.yaw_deg};
+                ImGui::SetNextItemWidth(220);
+                if (ImGui::InputScalarN("Offset XYZ (m)", ImGuiDataType_Double, tr, 3, nullptr, nullptr, "%.3f")) {
+                    cfg.tx = tr[0]; cfg.ty = tr[1]; cfg.tz = tr[2]; ch = true;
+                }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(220);
+                if (ImGui::InputScalarN("RPY (deg)", ImGuiDataType_Double, rpy, 3, nullptr, nullptr, "%.1f")) {
+                    cfg.roll_deg = rpy[0]; cfg.pitch_deg = rpy[1]; cfg.yaw_deg = rpy[2]; ch = true;
+                }
+                if (ch) controller.updateExtraLidarConfig(i, cfg);
+                ImGui::PopID();
+            }
+
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "SECONDARY RGB CAMERAS (Multi-Camera 360 Colorization)");
+            for (const auto& cname : controller.availableCameraNames()) {
+                if (ImGui::Button(("+ Add Cam: " + cname).c_str())) {
+                    controller.addExtraCameraConfig(cname);
+                }
+                ImGui::SameLine();
+            }
+            ImGui::NewLine();
+            auto cams = controller.extraCameraConfigs();
+            for (size_t i = 0; i < cams.size(); ++i) {
+                auto cfg = cams[i];
+                bool ch = false;
+                ImGui::PushID(static_cast<int>(200 + i));
+                if (ImGui::Checkbox((cfg.id + ": " + cfg.camera_name).c_str(), &cfg.enabled)) ch = true;
+                ImGui::SameLine();
+                if (ImGui::Button("Remove")) { controller.removeExtraCameraConfig(i); ImGui::PopID(); break; }
+                double tr[3] = {cfg.tx, cfg.ty, cfg.tz};
+                double rpy[3] = {cfg.roll_deg, cfg.pitch_deg, cfg.yaw_deg};
+                ImGui::SetNextItemWidth(220);
+                if (ImGui::InputScalarN("Offset XYZ (m)", ImGuiDataType_Double, tr, 3, nullptr, nullptr, "%.3f")) {
+                    cfg.tx = tr[0]; cfg.ty = tr[1]; cfg.tz = tr[2]; ch = true;
+                }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(220);
+                if (ImGui::InputScalarN("RPY (deg)", ImGuiDataType_Double, rpy, 3, nullptr, nullptr, "%.1f")) {
+                    cfg.roll_deg = rpy[0]; cfg.pitch_deg = rpy[1]; cfg.yaw_deg = rpy[2]; ch = true;
+                }
+                if (ch) controller.updateExtraCameraConfig(i, cfg);
+                ImGui::PopID();
             }
             ImGui::End();
         }

@@ -705,6 +705,47 @@ bool DesktopSessionController::startScanning() {
         host_imu_.start(sensor_toggles_.imu_source_id);
     }
 
+    // Start any enabled auxiliary LiDARs (Multi-LiDAR fusion) and auxiliary RGB cameras (Multi-Camera 360 colorization)
+    {
+        std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
+        extra_lidar_receivers_.clear();
+        extra_lidar_latest_.clear();
+        for (const auto& cfg : extra_lidar_configs_) {
+            if (!cfg.enabled) continue;
+            sensors::AiryNetworkConfig nc = net_config_;
+            nc.sensor_ip = cfg.sensor_ip;
+            nc.msop_port = cfg.msop_port;
+            nc.difop_port = cfg.difop_port;
+            nc.imu_port = cfg.imu_port;
+            auto rx = std::make_unique<sensors::AiryUdpReceiver>(nc);
+            std::string lid_id = cfg.id;
+            rx->setCallbacks(
+                [this, lid_id](const core::LidarFrame& f) {
+                    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+                    extra_lidar_latest_[lid_id] = f;
+                },
+                [](const core::ImuMeasurement&) {},
+                [](const core::AiryFactoryCalibration&) {});
+            rx->start();
+            extra_lidar_receivers_.push_back(std::move(rx));
+        }
+
+        extra_camera_captures_.clear();
+        extra_camera_latest_.clear();
+        for (const auto& cfg : extra_camera_configs_) {
+            if (!cfg.enabled || cfg.camera_name.empty()) continue;
+            auto cam = std::make_unique<DesktopCameraCapture>();
+            cam->setExactCameraNameOverride(cfg.camera_name);
+            std::string cam_id = cfg.id;
+            cam->setFrameCallback([this, cam_id](const core::RgbFrame& rgb) {
+                std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+                extra_camera_latest_[cam_id] = rgb;
+            });
+            cam->start(20);
+            extra_camera_captures_.push_back(std::move(cam));
+        }
+    }
+
     is_scanning_.store(true);
     worker_running_.store(true);
     slam_thread_ = std::thread(&DesktopSessionController::slamWorkerLoop, this);
@@ -722,6 +763,13 @@ void DesktopSessionController::stopScanning() {
     host_imu_.stop();
     udp_receiver_->stopRawRecording();
     udp_receiver_->stop();
+    {
+        std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
+        for (auto& rx : extra_lidar_receivers_) { if (rx) rx->stop(); }
+        extra_lidar_receivers_.clear();
+        for (auto& cam : extra_camera_captures_) { if (cam) cam->stop(); }
+        extra_camera_captures_.clear();
+    }
 }
 
 void DesktopSessionController::slamWorkerLoop() {
@@ -782,6 +830,42 @@ void DesktopSessionController::slamWorkerLoop() {
         if (!have_bundle) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
             continue;
+        }
+
+        // Attach latest frames from any enabled auxiliary LiDARs & auxiliary RGB cameras
+        {
+            std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
+            for (const auto& cfg : extra_lidar_configs_) {
+                if (!cfg.enabled) continue;
+                auto it = extra_lidar_latest_.find(cfg.id);
+                if (it != extra_lidar_latest_.end() && !it->second.points.empty()) {
+                    slam::ExtrinsicLidarInput inp;
+                    inp.sensor_id = cfg.id;
+                    inp.frame = std::move(it->second);
+                    it->second.points.clear();
+                    math::SO3d rot = math::SO3d::exp(math::Vec3d(
+                        cfg.roll_deg * math::kDegToRad,
+                        cfg.pitch_deg * math::kDegToRad,
+                        cfg.yaw_deg * math::kDegToRad));
+                    inp.T_primary_sensor = math::SE3d(rot, math::Vec3d(cfg.tx, cfg.ty, cfg.tz));
+                    u_bundle.extra_lidar_frames.push_back(std::move(inp));
+                }
+            }
+            for (const auto& cfg : extra_camera_configs_) {
+                if (!cfg.enabled) continue;
+                auto it = extra_camera_latest_.find(cfg.id);
+                if (it != extra_camera_latest_.end() && !it->second.rgb_bytes.empty()) {
+                    slam::ExtrinsicRgbInput inp;
+                    inp.sensor_id = cfg.id;
+                    inp.frame = it->second;
+                    math::SO3d rot = math::SO3d::exp(math::Vec3d(
+                        cfg.roll_deg * math::kDegToRad,
+                        cfg.pitch_deg * math::kDegToRad,
+                        cfg.yaw_deg * math::kDegToRad));
+                    inp.T_cam_lidar = math::SE3d(rot, math::Vec3d(cfg.tx, cfg.ty, cfg.tz)) * calib_profile_.T_cam_lidar;
+                    u_bundle.extra_rgb_frames.push_back(std::move(inp));
+                }
+            }
         }
 
         core::LidarFrame deskewed_body;
@@ -1251,6 +1335,61 @@ backend::ControlPointAlignmentResult DesktopSessionController::alignOtherScanByT
         return err;
     }
     return backend::ControlPointManager::solveMultiScanTiePointAlignment(control_points_, other_cps);
+}
+
+std::vector<ExtraLidarSourceConfig> DesktopSessionController::extraLidarConfigs() const {
+    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+    return extra_lidar_configs_;
+}
+
+void DesktopSessionController::addExtraLidarConfig() {
+    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+    size_t idx = extra_lidar_configs_.size() + 2;
+    ExtraLidarSourceConfig cfg;
+    cfg.id = "lidar_" + std::to_string(idx);
+    cfg.sensor_ip = "192.168.1." + std::to_string(199 + idx);
+    cfg.msop_port = static_cast<uint16_t>(6699 + (idx - 1));
+    cfg.difop_port = static_cast<uint16_t>(7788 + (idx - 1));
+    cfg.imu_port = static_cast<uint16_t>(6688 + (idx - 1));
+    extra_lidar_configs_.push_back(cfg);
+}
+
+void DesktopSessionController::updateExtraLidarConfig(size_t index, const ExtraLidarSourceConfig& cfg) {
+    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+    if (index < extra_lidar_configs_.size()) extra_lidar_configs_[index] = cfg;
+}
+
+void DesktopSessionController::removeExtraLidarConfig(size_t index) {
+    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+    if (index < extra_lidar_configs_.size()) {
+        extra_lidar_configs_.erase(extra_lidar_configs_.begin() + static_cast<ptrdiff_t>(index));
+    }
+}
+
+std::vector<ExtraCameraSourceConfig> DesktopSessionController::extraCameraConfigs() const {
+    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+    return extra_camera_configs_;
+}
+
+void DesktopSessionController::addExtraCameraConfig(const std::string& camera_name) {
+    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+    size_t idx = extra_camera_configs_.size() + 2;
+    ExtraCameraSourceConfig cfg;
+    cfg.id = "cam_" + std::to_string(idx);
+    cfg.camera_name = camera_name;
+    extra_camera_configs_.push_back(cfg);
+}
+
+void DesktopSessionController::updateExtraCameraConfig(size_t index, const ExtraCameraSourceConfig& cfg) {
+    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+    if (index < extra_camera_configs_.size()) extra_camera_configs_[index] = cfg;
+}
+
+void DesktopSessionController::removeExtraCameraConfig(size_t index) {
+    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+    if (index < extra_camera_configs_.size()) {
+        extra_camera_configs_.erase(extra_camera_configs_.begin() + static_cast<ptrdiff_t>(index));
+    }
 }
 
 }  // namespace desktop
