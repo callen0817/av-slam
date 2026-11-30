@@ -526,14 +526,22 @@ bool PointCloudExporter::exportToGaussianSplatPly(const std::string& file_path,
     std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) return false;
 
-    // Standard 3D Gaussian Splatting binary PLY header (readable by AV Splat, SuperSplat, Nerfstudio, etc.)
+    // Match AV Splat's 1,000,000-primitive interactive budget (formats/gaussian.py)
+    constexpr size_t kAvSplatMaxPrimitives = 950000;
+    const size_t stride = (points.size() > kAvSplatMaxPrimitives)
+        ? ((points.size() + kAvSplatMaxPrimitives - 1) / kAvSplatMaxPrimitives)
+        : 1;
+    size_t out_count = 0;
+    for (size_t i = 0; i < points.size(); i += stride) out_count++;
+
+    // Exact AV Splat / Graphdeco degree-zero Gaussian PLY header (float64 XYZ preserves Civil Coords!)
     out << "ply\n"
         << "format binary_little_endian 1.0\n"
-        << "comment Generated natively by AV Scan (AV SLAM) for AV Splat 3DGS\n"
-        << "element vertex " << points.size() << "\n"
-        << "property float x\n"
-        << "property float y\n"
-        << "property float z\n"
+        << "comment Generated natively by AV Scan (AV SLAM) — 100% AV Splat compatible\n"
+        << "element vertex " << out_count << "\n"
+        << "property double x\n"
+        << "property double y\n"
+        << "property double z\n"
         << "property float nx\n"
         << "property float ny\n"
         << "property float nz\n"
@@ -554,21 +562,24 @@ bool PointCloudExporter::exportToGaussianSplatPly(const std::string& file_path,
     const float log_scale = std::log(std::max(0.003f, default_splat_radius_m));
     const float logit_opacity = 2.2f;  // sigmoid(2.2) ~= 0.90
 
+#pragma pack(push, 1)
     struct GsplatVertex {
-        float x, y, z;
+        double x, y, z;
         float nx, ny, nz;
         float f_dc_0, f_dc_1, f_dc_2;
         float opacity;
         float scale_0, scale_1, scale_2;
         float rot_0, rot_1, rot_2, rot_3;
     };
+#pragma pack(pop)
 
-    for (const auto& p : points) {
+    for (size_t i = 0; i < points.size(); i += stride) {
+        const auto& p = points[i];
         GsplatVertex v{};
-        v.x = static_cast<float>(p.x);
-        v.y = static_cast<float>(p.y);
-        v.z = static_cast<float>(p.z);
-        v.nx = 0.0f; v.ny = 0.0f; v.nz = 1.0f;
+        v.x = p.x;
+        v.y = p.y;
+        v.z = p.z;
+        v.nx = 0.0f; v.ny = 0.0f; v.nz = 0.0f;
         const float r = p.colorized ? (static_cast<float>(p.r) / 255.0f) : std::clamp(p.intensity / 255.0f, 0.15f, 0.90f);
         const float g = p.colorized ? (static_cast<float>(p.g) / 255.0f) : r;
         const float b = p.colorized ? (static_cast<float>(p.b) / 255.0f) : r;
@@ -582,7 +593,27 @@ bool PointCloudExporter::exportToGaussianSplatPly(const std::string& file_path,
         v.rot_0 = 1.0f; v.rot_1 = 0.0f; v.rot_2 = 0.0f; v.rot_3 = 0.0f;
         out.write(reinterpret_cast<const char*>(&v), sizeof(v));
     }
-    return out.good();
+    if (!out.good()) return false;
+    out.close();
+
+    // Emit AV Splat .av.json provenance sidecar alongside the Gaussian PLY
+    std::ofstream sidecar(file_path + ".av.json", std::ios::trunc);
+    if (sidecar.is_open()) {
+        sidecar << "{\n"
+                << "  \"schema_version\": 1,\n"
+                << "  \"generator\": \"AV Scan (AV SLAM)\",\n"
+                << "  \"export_format\": \"Gaussian PLY\",\n"
+                << "  \"sh_degree\": 0,\n"
+                << "  \"units\": \"meters\",\n"
+                << "  \"coordinate_frame\": \"original source coordinates\",\n"
+                << "  \"color_encoding\": \"degree-zero spherical harmonics; f_dc=(RGB-0.5)/C0\",\n"
+                << "  \"scale_encoding\": \"natural logarithm\",\n"
+                << "  \"opacity_encoding\": \"logit\",\n"
+                << "  \"quaternion_order\": \"wxyz\",\n"
+                << "  \"primitive_count\": " << out_count << "\n"
+                << "}\n";
+    }
+    return true;
 }
 
 bool PointCloudExporter::exportAvSplatPackage(const std::string& output_dir,
