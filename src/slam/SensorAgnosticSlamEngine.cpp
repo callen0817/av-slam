@@ -475,12 +475,24 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
     for (const auto& ex : bundle.extra_rgb_frames) {
         if (!ex.frame.rgb_bytes.empty()) cam_count++;
     }
+    size_t depth_count = (active_depth.has_value() && active_depth->valid()) ? 1 : 0;
+    for (const auto& ex : bundle.extra_depth_frames) {
+        if (ex.frame.valid()) depth_count++;
+    }
+    size_t gnss_count = (bundle.gnss_fix.has_value() && bundle.gnss_fix->valid) ? 1 : 0;
+    for (const auto& g : bundle.extra_gnss_fixes) {
+        if (g.valid) gnss_count++;
+    }
     agnostic_status_.active_lidar_count = lidar_count;
+    agnostic_status_.active_depth_count = depth_count;
     agnostic_status_.active_camera_count = cam_count;
-    if (lidar_count > 1 || cam_count > 1) {
+    agnostic_status_.active_gnss_count = gnss_count;
+    if (lidar_count > 1 || depth_count > 1 || cam_count > 1 || gnss_count > 1) {
         std::string multi = agnostic_status_.mode_summary;
         if (lidar_count > 1) multi += " [LiDAR x" + std::to_string(lidar_count) + "]";
+        if (depth_count > 1) multi += " [Depth x" + std::to_string(depth_count) + "]";
         if (cam_count > 1)   multi += " [Cam x" + std::to_string(cam_count) + "]";
+        if (gnss_count > 1)  multi += " [RTK x" + std::to_string(gnss_count) + "]";
         agnostic_status_.mode_summary = multi;
     }
 
@@ -536,6 +548,20 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
             }
             has_geometry = true;
             agnostic_status_.depth_frames_fused++;
+
+            // Multi-Depth Fusion: merge any auxiliary depth cameras into the unified FLU point cloud
+            for (const auto& ex_d : bundle.extra_depth_frames) {
+                if (!ex_d.frame.valid()) continue;
+                auto ex_pts = sensors::LidarAnchoredDepthAligner::backProjectToPointCloud(
+                    ex_d.frame, ex_d.paired_rgb, 4, 0.30f, 4.50f, 0.30f);
+                for (auto& pt : ex_pts) {
+                    math::Vec3d flu(pt.z, -pt.x, -pt.y);
+                    math::Vec3d pf = ex_d.T_primary_depth.transform(flu);
+                    pt.x = pf.x; pt.y = pf.y; pt.z = pf.z;
+                    sync_bundle.lidar_frame.points.push_back(pt);
+                }
+                agnostic_status_.depth_frames_fused++;
+            }
 
             // If no hardware IMU is attached during Depth-only mode, synthesize a smooth
             // optical-flow gyro prior from consecutive RGB frames so rotations don't slip!
@@ -623,9 +649,21 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
                                     out_body_frame, out_world_frame, out_metrics);
     }
 
-    // 3. Apply geodetic GPS / RTK factor if a valid fix arrived in this bundle
-    if (ok && bundle.gnss_fix.has_value() && bundle.gnss_fix->valid) {
-        fuseGnssRtkMeasurement(bundle.gnss_fix.value());
+    // 3. Apply geodetic GPS / RTK factor — when multiple GNSS/RTK receivers are active,
+    // automatically pick the highest-accuracy fix (RTK_FIXED > RTK_FLOAT > DGPS > GPS_3D)
+    if (ok) {
+        const sensors::GnssRtkMeasurement* best_fix = nullptr;
+        auto consider = [&](const sensors::GnssRtkMeasurement& g) {
+            if (!g.valid) return;
+            if (!best_fix || g.horizontal_sigma_m < best_fix->horizontal_sigma_m) {
+                best_fix = &g;
+            }
+        };
+        if (bundle.gnss_fix.has_value()) consider(bundle.gnss_fix.value());
+        for (const auto& g : bundle.extra_gnss_fixes) consider(g);
+        if (best_fix) {
+            fuseGnssRtkMeasurement(*best_fix);
+        }
     }
     return ok;
 }

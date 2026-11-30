@@ -88,6 +88,22 @@ struct ExtraCameraSourceConfig {
     double roll_deg{0.0}, pitch_deg{0.0}, yaw_deg{180.0};
 };
 
+struct ExtraGnssRtkConfig {
+    std::string id{"rtk_2"};
+    bool enabled{true};
+    std::string serial_port;  // e.g. "COM6" or "/dev/ttyACM1" (independent of Primary IMU port!)
+    bool use_for_imu{false};
+    bool use_for_rtk{true};
+};
+
+struct SmartOptimizeRecommendation {
+    bool online_enhanced{false};
+    std::string recommended_primary;
+    std::string recommended_imu;
+    std::string recommended_rtk;
+    std::string summary;
+};
+
 struct DesktopProjectSummary {
     std::string id;
     std::string name;
@@ -217,6 +233,16 @@ public:
     void updateExtraCameraConfig(size_t index, const ExtraCameraSourceConfig& cfg);
     void removeExtraCameraConfig(size_t index);
 
+    std::vector<ExtraGnssRtkConfig> extraGnssConfigs() const;
+    void addExtraGnssConfig(const std::string& serial_port = "");
+    void updateExtraGnssConfig(size_t index, const ExtraGnssRtkConfig& cfg);
+    void removeExtraGnssConfig(size_t index);
+
+    // Smart Auto-Optimize: ranks connected LiDARs, Depths, Cameras, IMUs & RTK-GPS.
+    // preserve_manual_disables=false resets ALL sensors to optimal; true respects manually disabled sensors.
+    SmartOptimizeRecommendation computeOptimalSensorRecommendation(bool respect_manual_disables) const;
+    SmartOptimizeRecommendation applySmartSensorOptimization(bool preserve_manual_disables);
+
     // Hardware Auto-Detector, Online Capability Lookup & SDK Provisioner
     void refreshDetectedHardware();
     std::vector<sensors::DetectedHardwareDevice> detectedHardwareDevices() const { return hw_manager_.detectedDevices(); }
@@ -315,6 +341,9 @@ private:
     std::vector<ExtraCameraSourceConfig> extra_camera_configs_;
     std::vector<std::unique_ptr<DesktopCameraCapture>> extra_camera_captures_;
     std::unordered_map<std::string, core::RgbFrame> extra_camera_latest_;
+
+    std::vector<ExtraGnssRtkConfig> extra_gnss_configs_;
+    std::vector<std::unique_ptr<DesktopInertialSenseCapture>> extra_gnss_captures_;
     double last_lidar_arrival_sec_{0.0};
     uint64_t universal_seq_id_{0};
 

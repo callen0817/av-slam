@@ -744,6 +744,33 @@ bool DesktopSessionController::startScanning() {
             cam->start(20);
             extra_camera_captures_.push_back(std::move(cam));
         }
+
+        // Start any independent auxiliary Serial IMU / Dual-RTK receivers (e.g. IMX-6 IMU + separate uINS-3 Dual RTK)
+        extra_gnss_captures_.clear();
+        for (const auto& cfg : extra_gnss_configs_) {
+            if (!cfg.enabled || cfg.serial_port.empty()) continue;
+            auto rx = std::make_unique<DesktopInertialSenseCapture>();
+            bool use_i = cfg.use_for_imu;
+            bool use_r = cfg.use_for_rtk;
+            rx->setCallbacks(
+                [this, use_i](const core::ImuMeasurement& imu) {
+                    if (!use_i || sensor_toggles_.imu_mode == SensorSelectionMode::DISABLED_NONE) return;
+                    double now = steadyNowSec();
+                    if (!is_terrestrial_active_.load()) {
+                        synchronizer_.pushImu(imu, now);
+                        std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
+                        standalone_imu_queue_.push_back(imu);
+                        while (standalone_imu_queue_.size() > 160) standalone_imu_queue_.pop_front();
+                    }
+                },
+                [this, use_r](const std::string& nmea_gga) {
+                    if (use_r && sensor_toggles_.gnss_mode != SensorSelectionMode::DISABLED_NONE) {
+                        injectNmeaGnssSentence(nmea_gga);
+                    }
+                });
+            rx->start(cfg.serial_port);
+            extra_gnss_captures_.push_back(std::move(rx));
+        }
     }
 
     is_scanning_.store(true);
@@ -769,6 +796,8 @@ void DesktopSessionController::stopScanning() {
         extra_lidar_receivers_.clear();
         for (auto& cam : extra_camera_captures_) { if (cam) cam->stop(); }
         extra_camera_captures_.clear();
+        for (auto& grx : extra_gnss_captures_) { if (grx) grx->stop(); }
+        extra_gnss_captures_.clear();
     }
 }
 
@@ -1390,6 +1419,115 @@ void DesktopSessionController::removeExtraCameraConfig(size_t index) {
     if (index < extra_camera_configs_.size()) {
         extra_camera_configs_.erase(extra_camera_configs_.begin() + static_cast<ptrdiff_t>(index));
     }
+}
+
+std::vector<ExtraGnssRtkConfig> DesktopSessionController::extraGnssConfigs() const {
+    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+    return extra_gnss_configs_;
+}
+
+void DesktopSessionController::addExtraGnssConfig(const std::string& serial_port) {
+    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+    ExtraGnssRtkConfig cfg;
+    cfg.id = "rtk_" + std::to_string(extra_gnss_configs_.size() + 2);
+    cfg.serial_port = serial_port.empty() ? "COM6" : serial_port;
+    cfg.use_for_imu = false;
+    cfg.use_for_rtk = true;
+    extra_gnss_configs_.push_back(cfg);
+}
+
+void DesktopSessionController::updateExtraGnssConfig(size_t index, const ExtraGnssRtkConfig& cfg) {
+    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+    if (index < extra_gnss_configs_.size()) extra_gnss_configs_[index] = cfg;
+}
+
+void DesktopSessionController::removeExtraGnssConfig(size_t index) {
+    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+    if (index < extra_gnss_configs_.size()) {
+        extra_gnss_configs_.erase(extra_gnss_configs_.begin() + static_cast<ptrdiff_t>(index));
+    }
+}
+
+SmartOptimizeRecommendation DesktopSessionController::computeOptimalSensorRecommendation(
+    bool respect_manual_disables) const {
+    SmartOptimizeRecommendation rec;
+    rec.online_enhanced = hw_manager_.isOnline();
+
+    const bool lidar_allowed = !respect_manual_disables || (sensor_toggles_.lidar_mode != SensorSelectionMode::DISABLED_NONE);
+    const bool depth_allowed = !respect_manual_disables || (sensor_toggles_.depth_mode != SensorSelectionMode::DISABLED_NONE);
+    const bool rgb_allowed   = !respect_manual_disables || (sensor_toggles_.rgb_mode != SensorSelectionMode::DISABLED_NONE);
+    const bool imu_allowed   = !respect_manual_disables || (sensor_toggles_.imu_mode != SensorSelectionMode::DISABLED_NONE);
+    const bool gnss_allowed  = !respect_manual_disables || (sensor_toggles_.gnss_mode != SensorSelectionMode::DISABLED_NONE);
+
+    auto hw = hw_manager_.detectedDevices();
+    bool has_lidar = false, has_depth = false, has_rgb = false;
+    for (const auto& d : hw) {
+        if (d.matched_registry) {
+            if (d.registry_entry.capabilities & slam::SENSOR_LIDAR) has_lidar = true;
+            if (d.registry_entry.capabilities & slam::SENSOR_DEPTH_CAMERA) has_depth = true;
+            if (d.registry_entry.capabilities & slam::SENSOR_RGB_CAMERA) has_rgb = true;
+        }
+    }
+
+    if (lidar_allowed && has_lidar)      rec.recommended_primary = "LiDAR (RoboSense Airy)";
+    else if (depth_allowed && has_depth) rec.recommended_primary = "Depth Camera (Orbbec Gemini 336L)";
+    else if (rgb_allowed && has_rgb)     rec.recommended_primary = "Monocular RGB Camera";
+    else                                 rec.recommended_primary = "None Enabled";
+
+    if (!imu_allowed) {
+        rec.recommended_imu = "Disabled by User (None)";
+    } else {
+        auto imus = availableImuSources();
+        rec.recommended_imu = "Optical-Flow Gyro Fallback";
+        for (const auto& imu : imus) {
+            if (imu.id == "airy_imu" && (!lidar_allowed || !has_lidar)) continue;
+            if (imu.id == "inertial_sense_imu" && inertial_sense_.enumerateCandidatePorts().empty()) continue;
+            rec.recommended_imu = imu.display_name + " (Prio " + std::to_string(imu.priority) + ")";
+            break;
+        }
+    }
+
+    if (!gnss_allowed) {
+        rec.recommended_rtk = "Disabled by User (None)";
+    } else {
+        auto ports = inertial_sense_.enumerateCandidatePorts();
+        rec.recommended_rtk = ports.empty() ? "Auto Standby (Dual-RTK ready on USB Serial)"
+                                            : ("Inertial Sense Dual RTK (" + ports.front().port_name + ")");
+    }
+
+    rec.summary = std::string(rec.online_enhanced ? "[ONLINE SMART] " : "[OFFLINE SMART] ") +
+                  "Primary: " + rec.recommended_primary +
+                  " | IMU: " + rec.recommended_imu +
+                  " | RTK: " + rec.recommended_rtk;
+    return rec;
+}
+
+SmartOptimizeRecommendation DesktopSessionController::applySmartSensorOptimization(bool preserve_manual_disables) {
+    refreshDetectedHardware();
+    if (!preserve_manual_disables) {
+        sensor_toggles_.primary_geometry = PrimaryGeometrySensorMode::AUTO_BEST;
+        sensor_toggles_.lidar_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.rgb_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.rgb_device_name.clear();
+        camera_.setExactCameraNameOverride("");
+        sensor_toggles_.depth_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.imu_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.imu_source_id.clear();
+        sensor_toggles_.gnss_mode = SensorSelectionMode::AUTO;
+    } else {
+        // Keep manually disabled sensors OFF, reset remaining enabled sensors to AUTO optimal ranking
+        sensor_toggles_.primary_geometry = PrimaryGeometrySensorMode::AUTO_BEST;
+        if (sensor_toggles_.rgb_mode == SensorSelectionMode::ENABLED_SPECIFIC) {
+            sensor_toggles_.rgb_mode = SensorSelectionMode::AUTO;
+            sensor_toggles_.rgb_device_name.clear();
+            camera_.setExactCameraNameOverride("");
+        }
+        if (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC) {
+            sensor_toggles_.imu_mode = SensorSelectionMode::AUTO;
+            sensor_toggles_.imu_source_id.clear();
+        }
+    }
+    return computeOptimalSensorRecommendation(preserve_manual_disables);
 }
 
 }  // namespace desktop

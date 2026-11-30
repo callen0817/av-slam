@@ -198,6 +198,7 @@ int main(int argc, char** argv) {
     char gcp_csv_path[256] = "civil_control.csv";
     char tie_scan_dir[256] = "";
     std::string gcp_status;
+    std::string optimize_status;
     bool cslam_guest_mode = false;
     std::string cslam_join_status;
 
@@ -416,6 +417,11 @@ int main(int argc, char** argv) {
                 }
             }
             if (ImGui::Button("Calibrate")) show_calib_window = !show_calib_window;
+            if (ImGui::Button("Optimize")) {
+                auto rec = controller.applySmartSensorOptimization(false);
+                optimize_status = rec.summary;
+                show_multi_rig_window = true;
+            }
             {
                 auto gcp_cnt = controller.controlPoints().size();
                 char gcp_btn[48];
@@ -1001,7 +1007,23 @@ int main(int argc, char** argv) {
 
         // Multi-LiDAR & Multi-Camera Array Manager Window
         if (show_multi_rig_window) {
-            ImGui::Begin("Multi-LiDAR & Multi-Camera Rig Array", &show_multi_rig_window, ImGuiWindowFlags_AlwaysAutoResize);
+            ImGui::Begin("Multi-Sensor Rig Array & Smart Optimizer", &show_multi_rig_window, ImGuiWindowFlags_AlwaysAutoResize);
+            if (ImGui::Button("Optimize All (Reset to Best Connected)")) {
+                auto rec = controller.applySmartSensorOptimization(false);
+                optimize_status = rec.summary;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Optimize Remaining (Keep Disabled Off)")) {
+                auto rec = controller.applySmartSensorOptimization(true);
+                optimize_status = rec.summary;
+            }
+            if (!optimize_status.empty()) {
+                ImGui::TextColored(ImVec4(0.29f, 0.87f, 0.50f, 1.0f), "%s", optimize_status.c_str());
+            } else {
+                auto rec = controller.computeOptimalSensorRecommendation(true);
+                ImGui::TextDisabled("%s", rec.summary.c_str());
+            }
+            ImGui::Separator();
             ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "SECONDARY LiDAR SENSORS (Fused into Primary Sweep)");
             if (ImGui::Button("+ Add Secondary LiDAR")) {
                 controller.addExtraLidarConfig();
@@ -1071,6 +1093,32 @@ int main(int argc, char** argv) {
                     cfg.roll_deg = rpy[0]; cfg.pitch_deg = rpy[1]; cfg.yaw_deg = rpy[2]; ch = true;
                 }
                 if (ch) controller.updateExtraCameraConfig(i, cfg);
+                ImGui::PopID();
+            }
+
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "ADDITIONAL SERIAL IMU / DUAL-RTK GPS RECEIVERS (e.g. IMX-6 IMU + uINS-3 RTK)");
+            if (ImGui::Button("+ Add Serial IMU / RTK Port")) {
+                controller.addExtraGnssConfig();
+            }
+            auto gnss_list = controller.extraGnssConfigs();
+            for (size_t i = 0; i < gnss_list.size(); ++i) {
+                auto cfg = gnss_list[i];
+                bool ch = false;
+                ImGui::PushID(static_cast<int>(300 + i));
+                if (ImGui::Checkbox(cfg.id.c_str(), &cfg.enabled)) ch = true;
+                ImGui::SameLine();
+                char pb[32]{};
+                std::strncpy(pb, cfg.serial_port.c_str(), sizeof(pb) - 1);
+                ImGui::SetNextItemWidth(90);
+                if (ImGui::InputText("Port", pb, sizeof(pb))) { cfg.serial_port = pb; ch = true; }
+                ImGui::SameLine();
+                if (ImGui::Checkbox("IMU", &cfg.use_for_imu)) ch = true;
+                ImGui::SameLine();
+                if (ImGui::Checkbox("RTK-GPS", &cfg.use_for_rtk)) ch = true;
+                ImGui::SameLine();
+                if (ImGui::Button("Remove")) { controller.removeExtraGnssConfig(i); ImGui::PopID(); break; }
+                if (ch) controller.updateExtraGnssConfig(i, cfg);
                 ImGui::PopID();
             }
             ImGui::End();
