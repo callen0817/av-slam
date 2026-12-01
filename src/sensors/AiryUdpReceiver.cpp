@@ -171,6 +171,86 @@ core::AiryFactoryCalibration AiryUdpReceiver::getCalibration() const {
     return decoder_.getCalibration();
 }
 
+AiryEnvironmentMode AiryUdpReceiver::environmentMode() const {
+    std::lock_guard<std::mutex> lock(decoder_mutex_);
+    return decoder_.environmentMode();
+}
+
+std::string AiryUdpReceiver::liveAiryModeSummary() const {
+    std::lock_guard<std::mutex> lock(decoder_mutex_);
+    return decoder_.liveModeSummary();
+}
+
+bool AiryUdpReceiver::applyEnvironmentMode(AiryEnvironmentMode mode, std::string& out_status) {
+    uint16_t target_rpm = 600;
+    uint8_t target_ret = 0x04; // Strongest
+    const char* mode_label = "Indoor/Survey (10Hz Strongest)";
+    if (mode == AiryEnvironmentMode::OUTDOOR_FOLIAGE) {
+        target_rpm = 600;
+        target_ret = 0x00; // Dual Return
+        mode_label = "Outdoor/Foliage (10Hz Dual Return)";
+    } else if (mode == AiryEnvironmentMode::DRONE_HIGH_SPEED) {
+        target_rpm = 1200;
+        target_ret = 0x04; // Strongest @ 20Hz
+        mode_label = "Drone/High-Speed (20Hz Strongest)";
+    }
+
+    std::array<uint8_t, AiryDecoder::kDifopPacketSize> base_difop{};
+    bool used_live_difop = false;
+    {
+        std::lock_guard<std::mutex> lock(decoder_mutex_);
+        decoder_.setEnvironmentMode(mode);
+        if (has_raw_difop_) {
+            base_difop = last_raw_difop_;
+            used_live_difop = true;
+        } else {
+            AiryDecoder::buildDifopPacket(decoder_.getCalibration(), base_difop);
+        }
+    }
+
+    std::array<uint8_t, AiryDecoder::kDifopPacketSize> ucwp{};
+    AiryDecoder::buildUcwpFromDifop(base_difop, target_rpm, target_ret, ucwp);
+
+    // Send 1248-byte UCWP UDP packet to sensor_ip:difop_port (default 192.168.1.200:7788)
+#if defined(_WIN32)
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) {
+        out_status = std::string(mode_label) + " — SLAM tuned (UCWP socket failed)";
+        return false;
+    }
+#else
+    int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s < 0) {
+        out_status = std::string(mode_label) + " — SLAM tuned (UCWP socket failed)";
+        return false;
+    }
+#endif
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(config_.difop_port);
+    bool ip_ok = (inet_pton(AF_INET, config_.sensor_ip.c_str(), &dst.sin_addr) == 1);
+    bool sent_ok = false;
+    if (ip_ok) {
+        int n = sendto(s, reinterpret_cast<const char*>(ucwp.data()),
+                       static_cast<int>(ucwp.size()), 0,
+                       reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+        sent_ok = (n == static_cast<int>(ucwp.size()));
+    }
+#if defined(_WIN32)
+    closesocket(s);
+#else
+    close(s);
+#endif
+
+    if (sent_ok) {
+        out_status = std::string(mode_label) + (used_live_difop
+            ? " — UCWP sent to Airy!" : " — SLAM tuned + UCWP sent (connect Airy for DIFOP confirm)");
+        return true;
+    }
+    out_status = std::string(mode_label) + " — SLAM tuned (Airy offline)";
+    return false;
+}
+
 bool AiryUdpReceiver::replayRawFile(const std::string& raw_file_path,
                                     size_t& out_frames_decoded,
                                     size_t& out_imus_decoded) {
@@ -318,6 +398,10 @@ void AiryUdpReceiver::receiveLoop() {
                 {
                     std::lock_guard<std::mutex> lock(decoder_mutex_);
                     ok = decoder_.decodeDifopPacket(buf, static_cast<size_t>(n), cal);
+                    if (ok && static_cast<size_t>(n) == AiryDecoder::kDifopPacketSize) {
+                        std::memcpy(last_raw_difop_.data(), buf, AiryDecoder::kDifopPacketSize);
+                        has_raw_difop_ = true;
+                    }
                     cb = on_difop_;
                 }
                 if (ok && cb) {

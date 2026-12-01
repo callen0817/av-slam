@@ -106,7 +106,7 @@ inline void writeTimestamp10Bytes(uint8_t* p, double timestamp_sec) {
 // O(N) per-ring mixed-return ("flying pixel" / doorway veil) filter (< 0.3 ms per 75k-pt sweep).
 // Rejects isolated mid-air range bridge points that jump sharply from BOTH immediate azimuth
 // neighbors on the same laser ring, while preserving 100% of sharp foreground edges and walls.
-void filterFlyingPixelsPerRing(std::vector<core::LidarPointXYZIRT>& pts) {
+void filterFlyingPixelsPerRing(std::vector<core::LidarPointXYZIRT>& pts, bool dual_return_safe) {
     const size_t n = pts.size();
     if (n < 1000) return;
 
@@ -134,6 +134,9 @@ void filterFlyingPixelsPerRing(std::vector<core::LidarPointXYZIRT>& pts) {
             float daz_r = std::abs(p_next.azimuth_deg - p_curr.azimuth_deg);
             if (daz_r > 180.0f) daz_r = 360.0f - daz_r;
             if (daz_l > 3.0f || daz_r > 3.0f) continue;
+            // In Dual-Return mode, consecutive points at the same azimuth are return 1 & return 2
+            // (e.g., leaf + ground behind it) — never strip second returns!
+            if (dual_return_safe && (daz_l < 0.05f || daz_r < 0.05f)) continue;
 
             const float rc = p_curr.range_m;
             const float rp = p_prev.range_m;
@@ -228,6 +231,56 @@ AiryDecoder::AiryDecoder() {
 void AiryDecoder::setCalibration(const core::AiryFactoryCalibration& calib) {
     calib_ = calib;
     rebuildTrigonometricTables();
+}
+
+void AiryDecoder::setEnvironmentMode(AiryEnvironmentMode mode) {
+    env_mode_ = mode;
+    switch (mode) {
+        case AiryEnvironmentMode::OUTDOOR_FOLIAGE:
+            active_min_range_m_ = 0.35;
+            active_max_range_m_ = 60.0;
+            break;
+        case AiryEnvironmentMode::DRONE_HIGH_SPEED:
+            active_min_range_m_ = 0.40;
+            active_max_range_m_ = 60.0;
+            break;
+        case AiryEnvironmentMode::INDOOR_SURVEY:
+        default:
+            active_min_range_m_ = kMinValidRangeMeters;
+            active_max_range_m_ = 35.0;
+            break;
+    }
+}
+
+std::string AiryDecoder::liveModeSummary() const {
+    const char* env_str = (env_mode_ == AiryEnvironmentMode::OUTDOOR_FOLIAGE)
+        ? "Outdoor/Foliage"
+        : ((env_mode_ == AiryEnvironmentMode::DRONE_HIGH_SPEED) ? "Drone/20Hz" : "Indoor/Survey");
+    if (!has_live_difop_mode_) {
+        return std::string(env_str) + " (Waiting DIFOP)";
+    }
+    const double hz = static_cast<double>(live_motor_rpm_) / 60.0;
+    const char* ret_str = (live_return_mode_ == 0x00)
+        ? "Dual Return"
+        : ((live_return_mode_ == 0x05) ? "Last" : ((live_return_mode_ == 0x06) ? "First" : "Strongest"));
+    char buf[96]{};
+    std::snprintf(buf, sizeof(buf), "%s | Live: %.0f Hz (%u RPM) %s", env_str, hz, live_motor_rpm_, ret_str);
+    return buf;
+}
+
+bool AiryDecoder::buildUcwpFromDifop(const std::array<uint8_t, kDifopPacketSize>& base_difop,
+                                     uint16_t motor_rpm,
+                                     uint8_t return_mode,
+                                     std::array<uint8_t, kDifopPacketSize>& out_ucwp) {
+    out_ucwp = base_difop;
+    // Standard RoboSense UCWP 8-byte header: 0xAA 0x00 0xFF 0x11 0x22 0x22 0xAA 0xAA
+    static const uint8_t kUcwpHeader[8] = {0xAA, 0x00, 0xFF, 0x11, 0x22, 0x22, 0xAA, 0xAA};
+    std::memcpy(out_ucwp.data(), kUcwpHeader, 8);
+    // Motor speed register (MOT_SPD) at bytes 8..9 (big-endian RPM: 600=0x0258, 1200=0x04B0)
+    writeUint16BE(out_ucwp.data() + 8, motor_rpm);
+    // Return / echo mode register at byte 300 (0x00=Dual, 0x04=Strongest, 0x05=Last, 0x06=First)
+    out_ucwp[300] = return_mode;
+    return true;
 }
 
 void AiryDecoder::rebuildTrigonometricTables() {
@@ -325,7 +378,9 @@ bool AiryDecoder::decodeMsopPacket(const uint8_t* data, size_t len,
             if (block_azimuth_deg < last_azimuth_deg_ && (last_azimuth_deg_ - block_azimuth_deg) > 180.0) {
                 if (!accumulating_frame_.points.empty()) {
                     accumulating_frame_.timestamp_end_sec = pkt_timestamp_sec + (b / 2) * kBlockIntervalSec;
-                    filterFlyingPixelsPerRing(accumulating_frame_.points);
+                    filterFlyingPixelsPerRing(accumulating_frame_.points,
+                                              env_mode_ == AiryEnvironmentMode::OUTDOOR_FOLIAGE ||
+                                              live_return_mode_ == 0x00);
                     out_completed_frame = std::move(accumulating_frame_);
                     out_sweep_completed = true;
                     next_frame_id_++;
@@ -353,7 +408,7 @@ bool AiryDecoder::decodeMsopPacket(const uint8_t* data, size_t len,
             if (dist_counts == 0) continue;
 
             double range_m = static_cast<double>(dist_counts) * kDistanceResolutionMeters;
-            if (range_m < kMinValidRangeMeters || range_m > kMaxValidRangeMeters) {
+            if (range_m < active_min_range_m_ || range_m > active_max_range_m_) {
                 continue;
             }
 
@@ -434,6 +489,12 @@ bool AiryDecoder::decodeDifopPacket(const uint8_t* data, size_t len,
         uint16_t hw_imu_port = readUint16BE(data + 359);
         out_calib.imu_port = (hw_imu_port >= 1024) ? hw_imu_port : 6688;
         out_calib.return_mode = data[300];
+        uint16_t rpm = readUint16BE(data + 8);
+        if (rpm >= 300 && rpm <= 2400) {
+            live_motor_rpm_ = rpm;
+        }
+        live_return_mode_ = data[300];
+        has_live_difop_mode_ = true;
 
         // Parse COR_VERT_ANG (288 bytes at offset 468: 96 channels * 3 bytes)
         for (size_t i = 0; i < kTotalBeams; ++i) {
@@ -492,6 +553,12 @@ bool AiryDecoder::decodeDifopPacket(const uint8_t* data, size_t len,
         out_calib.difop_port = readUint16BE(data + 34);
         out_calib.imu_port = readUint16BE(data + 36);
         out_calib.return_mode = data[300];
+        uint16_t rpm = readUint16BE(data + 8);
+        if (rpm >= 300 && rpm <= 2400) {
+            live_motor_rpm_ = rpm;
+        }
+        live_return_mode_ = data[300];
+        has_live_difop_mode_ = true;
 
         // Parse COR_VERT_ANG (288 bytes at offset 304: 96 channels * 3 bytes)
         bool has_nonzero_vert = false;

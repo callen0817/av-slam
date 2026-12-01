@@ -76,6 +76,11 @@ public:
     AiryPacketStats getPacketStats() const;
     core::AiryFactoryCalibration getCalibration() const;
 
+    // Live hardware mode switching: updates decoder tuning & sends UCWP UDP packet to Airy
+    bool applyEnvironmentMode(AiryEnvironmentMode mode, std::string& out_status);
+    AiryEnvironmentMode environmentMode() const;
+    std::string liveAiryModeSummary() const;
+
 private:
     void receiveLoop();
 
@@ -83,6 +88,8 @@ private:
     mutable std::mutex decoder_mutex_;
     AiryDecoder decoder_;
     RawSensorRecorder recorder_;
+    std::array<uint8_t, AiryDecoder::kDifopPacketSize> last_raw_difop_{};
+    bool has_raw_difop_{false};
 
     FrameCallback on_frame_;
     ImuCallback on_imu_;

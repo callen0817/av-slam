@@ -31,6 +31,12 @@ struct AiryPacketStats {
     }
 };
 
+enum class AiryEnvironmentMode : uint8_t {
+    INDOOR_SURVEY = 0,     // 10 Hz (600 RPM) + Strongest Return (max indoor geometric accuracy)
+    OUTDOOR_FOLIAGE = 1,   // 10 Hz (600 RPM) + Dual Return (1.72M pts/s, penetrates trees/fences)
+    DRONE_HIGH_SPEED = 2   // 20 Hz (1200 RPM) + Strongest Return (2x sweep rate, low motion blur)
+};
+
 class AiryDecoder {
 public:
     static constexpr size_t kMsopPacketSize = 1248;
@@ -76,6 +82,18 @@ public:
     const AiryPacketStats& getStats() const { return stats_; }
     void resetStats() { stats_ = AiryPacketStats{}; }
 
+    void setEnvironmentMode(AiryEnvironmentMode mode);
+    AiryEnvironmentMode environmentMode() const { return env_mode_; }
+    uint16_t liveMotorRpm() const { return live_motor_rpm_; }
+    uint8_t liveReturnMode() const { return live_return_mode_; }
+    std::string liveModeSummary() const;
+
+    // Builds a 1248-byte RoboSense UCWP UDP configuration packet from a live DIFOP snapshot
+    static bool buildUcwpFromDifop(const std::array<uint8_t, kDifopPacketSize>& base_difop,
+                                   uint16_t motor_rpm,
+                                   uint8_t return_mode,
+                                   std::array<uint8_t, kDifopPacketSize>& out_ucwp);
+
     // Deterministic packet builders for protocol verification & recorded dataset synthesis
     static void buildDifopPacket(const core::AiryFactoryCalibration& calib,
                                  std::array<uint8_t, kDifopPacketSize>& out_pkt);
@@ -99,6 +117,13 @@ private:
     double last_azimuth_deg_{-1.0};
     uint64_t next_frame_id_{1};
     core::LidarFrame accumulating_frame_{};
+
+    AiryEnvironmentMode env_mode_{AiryEnvironmentMode::INDOOR_SURVEY};
+    double active_min_range_m_{kMinValidRangeMeters};
+    double active_max_range_m_{35.0};
+    uint16_t live_motor_rpm_{600};
+    uint8_t live_return_mode_{0x04};
+    bool has_live_difop_mode_{false};
 };
 
 }  // namespace sensors
