@@ -555,8 +555,13 @@ bool AvSpatialBundleExporter::exportWalkthroughBundle(const std::string& session
         if (st.point_count == 0) {
             st.point_count = global_cloud.size();
         }
-        bool has_existing_pano = !st.pano_image_relpath.empty() && fs::exists(dir / st.pano_image_relpath);
-        if (!has_existing_pano) {
+        // Preserve real captured camera panoramas (.jpg), but ALWAYS re-render synthesized
+        // virtual station panoramas (.png) so repeated scans in a folder never inherit stale panos.
+        const bool is_real_jpg_pano =
+            st.pano_image_relpath.size() >= 4 &&
+            st.pano_image_relpath.substr(st.pano_image_relpath.size() - 4) == ".jpg" &&
+            fs::exists(dir / st.pano_image_relpath);
+        if (!is_real_jpg_pano) {
             st.pano_image_relpath = "panos/" + st.station_id + ".png";
             st.depth_image_relpath = "";
             if (!global_cloud.empty()) {
