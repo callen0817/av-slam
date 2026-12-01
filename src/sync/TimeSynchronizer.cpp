@@ -86,7 +86,8 @@ bool TimeSynchronizer::pushRgbFrame(const core::RgbFrame& rgb_frame) {
     entry.host_timestamp_sec = rgb_frame.timestamp_sec;
     entry.frame = rgb_frame;
     rgb_buffer_.push_back(std::move(entry));
-    while (rgb_buffer_.size() > 90) {
+    // Keep 15 frames (~500 ms at 30fps) — plenty for +/-100ms sync without bloating mobile RAM
+    while (rgb_buffer_.size() > 15) {
         rgb_buffer_.pop_front();
     }
     diag_.camera_frames_received++;
