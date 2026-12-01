@@ -50,6 +50,7 @@ set(AVSLAM_CORE_SOURCES
     src/terrestrial/TerrestrialStationManager.cpp
     src/sensors/HardwareRegistry.cpp
     src/backend/ControlPointManager.cpp
+    src/licensing/LicenseManager.cpp
 )
 
 add_library(avslam_core STATIC ${AVSLAM_CORE_SOURCES})
@@ -156,6 +157,10 @@ if(AVSLAM_BUILD_TESTS AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     add_executable(avslam_agnostic_test tests/test_sensor_agnostic_slam.cpp)
     target_link_libraries(avslam_agnostic_test PRIVATE avslam_core)
     add_test(NAME SensorAgnosticSlamTest COMMAND avslam_agnostic_test)
+
+    add_executable(avslam_licensing_test tests/test_licensing.cpp)
+    target_link_libraries(avslam_licensing_test PRIVATE avslam_core)
+    add_test(NAME LicensingEntitlementTest COMMAND avslam_licensing_test)
 
     add_executable(avslam_live_regression_test tests/test_live_scan_regression.cpp)
     target_link_libraries(avslam_live_regression_test PRIVATE avslam_core)
