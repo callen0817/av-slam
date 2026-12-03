@@ -58,14 +58,20 @@ public:
     using FrameCallback = std::function<void(const core::LidarFrame&)>;
     using SecondaryFrameCallback = std::function<void(const std::string& src_ip, const core::LidarFrame&)>;
     using ImuCallback = std::function<void(const core::ImuMeasurement&)>;
+    using SecondaryImuCallback = std::function<void(const std::string& src_ip, const core::ImuMeasurement&)>;
     using DifopCallback = std::function<void(const core::AiryFactoryCalibration&)>;
+    using SecondaryDifopCallback = std::function<void(const std::string& src_ip, const core::AiryFactoryCalibration&)>;
 
     explicit AiryUdpReceiver(const AiryNetworkConfig& config = AiryNetworkConfig{});
     ~AiryUdpReceiver();
 
     void setCallbacks(FrameCallback on_frame, ImuCallback on_imu, DifopCallback on_difop);
     void setSecondaryFrameCallback(SecondaryFrameCallback on_secondary_frame);
+    void setSecondaryImuCallback(SecondaryImuCallback on_secondary_imu);
+    void setSecondaryDifopCallback(SecondaryDifopCallback on_secondary_difop);
     void setMultiSourceDemuxEnabled(bool enabled);
+    void setExpectedPrimaryIp(const std::string& expected_ip, bool strict_match = false);
+    void setSecondaryReservedIps(const std::vector<std::string>& reserved_ips);
     void updateConfig(const AiryNetworkConfig& config);
 
     bool start();
@@ -99,6 +105,9 @@ private:
     std::unordered_map<std::string, uint64_t> extra_frame_counts_;
     std::vector<std::string> discovered_ips_;
     std::string primary_source_ip_;
+    std::string expected_primary_ip_;
+    bool strict_primary_ip_{false};
+    std::vector<std::string> secondary_reserved_ips_;
     bool multi_source_demux_{true};
     RawSensorRecorder recorder_;
     std::array<uint8_t, AiryDecoder::kDifopPacketSize> last_raw_difop_{};
@@ -107,7 +116,9 @@ private:
     FrameCallback on_frame_;
     SecondaryFrameCallback on_secondary_frame_;
     ImuCallback on_imu_;
+    SecondaryImuCallback on_secondary_imu_;
     DifopCallback on_difop_;
+    SecondaryDifopCallback on_secondary_difop_;
 
     std::atomic<bool> running_{false};
     std::thread worker_thread_;

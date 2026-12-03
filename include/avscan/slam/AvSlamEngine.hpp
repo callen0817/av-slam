@@ -214,6 +214,7 @@ private:
     std::vector<core::ImuMeasurement> init_imu_accum_;
     core::ImuMeasurement last_imu_{};
     bool has_last_imu_{false};
+    bool imu_gravity_initialized_{false};
 
     std::vector<core::SlamState> trajectory_;
     std::deque<std::pair<double, math::SE3d>> recent_pose_history_;

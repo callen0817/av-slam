@@ -121,7 +121,123 @@ int main() {
         CHECK(engine.getAgnosticStatus().monocular_frames_tracked == 3);
     }
 
-    std::printf("[PASS] Unified Sensor-Agnostic AV-SLAM Test (LiDAR+IMU+RTK, Depth-Only, Monocular-Only, %zu profiles)\n",
+    // 5. Mode D: Standalone Secondary LiDAR (#2) WITHOUT Primary LiDAR (#1)
+    {
+        slam::SensorAgnosticSlamEngine engine;
+        for (int i = 0; i < 4; ++i) {
+            slam::UniversalSensorBundle b;
+            b.sequence_id = static_cast<uint64_t>(i + 1);
+            b.timestamp_sec = i * 0.1;
+            b.host_receive_time_sec = 100.0 + i * 0.1;
+            // Intentionally leave b.lidar_frame empty! Only lidar_2 is enabled.
+            slam::ExtrinsicLidarInput sec;
+            sec.sensor_id = "lidar_2";
+            sec.frame = makeRoomSweep(b.sequence_id, b.timestamp_sec);
+            sec.host_receive_time_sec = b.host_receive_time_sec;
+            sec.auto_calibrate_extrinsic = true;
+            b.extra_lidar_frames.push_back(sec);
+            for (int k = 0; k < 20; ++k) {
+                core::ImuMeasurement m;
+                m.timestamp_sec = b.timestamp_sec + k * 0.005;
+                m.accel_mps2 = {0.0, 0.0, 9.80665};
+                b.imu_measurements.push_back(m);
+            }
+            core::LidarFrame body, world;
+            slam::EstimatorMetrics met;
+            CHECK(engine.processUniversalBundle(b, body, world, met));
+            CHECK(!world.points.empty());
+        }
+        CHECK(engine.getAgnosticStatus().frames_processed == 4);
+        CHECK(engine.getCurrentState().T_world_body.t.norm() < 0.05);
+    }
+
+    // 6. Mode E: Dual-LiDAR with 45-deg pitched + 90-deg rolled Secondary Airy & gravity-assisted 3D lock
+    {
+        slam::SensorAgnosticSlamEngine engine;
+        const math::SO3d R_true_body_sec =
+            math::SO3d::exp(math::Vec3d(0.0, 0.0, 60.0 * math::kDegToRad)) *
+            math::SO3d::exp(math::Vec3d(0.0, 45.0 * math::kDegToRad, 0.0)) *
+            math::SO3d::exp(math::Vec3d(90.0 * math::kDegToRad, 0.0, 0.0));
+        const math::SE3d T_true_body_sec(R_true_body_sec, math::Vec3d(0.15, -0.10, 0.05));
+        const math::SE3d T_sec_from_body = T_true_body_sec.inverse();
+
+        for (int i = 0; i < 6; ++i) {
+            slam::UniversalSensorBundle b;
+            b.sequence_id = static_cast<uint64_t>(i + 1);
+            b.timestamp_sec = i * 0.1;
+            b.host_receive_time_sec = 200.0 + i * 0.1;
+            b.lidar_frame = makeRoomSweep(b.sequence_id, b.timestamp_sec);
+            for (int k = 0; k < 20; ++k) {
+                core::ImuMeasurement m;
+                m.timestamp_sec = b.timestamp_sec + k * 0.005;
+                m.accel_mps2 = {0.0, 0.0, 9.80665};
+                b.imu_measurements.push_back(m);
+            }
+
+            // Generate secondary sweep in secondary's rotated & offset sensor frame with a different internal clock!
+            core::LidarFrame prim_raw = makeRoomSweep(b.sequence_id, b.timestamp_sec);
+            const auto& rig = engine.coreEngine().sensorRigConfig();
+            slam::ExtrinsicLidarInput sec;
+            sec.sensor_id = "lidar_2";
+            sec.frame.frame_id = b.sequence_id;
+            sec.frame.timestamp_start_sec = 9999.0 + i * 0.1;  // Intentionally unsynchronized hardware clock!
+            sec.frame.timestamp_end_sec = 9999.1 + i * 0.1;
+            sec.host_receive_time_sec = b.host_receive_time_sec + 0.02;
+            sec.auto_calibrate_extrinsic = true;
+            sec.has_sec_gravity = true;
+            sec.sec_gravity_body = T_sec_from_body.so3 * math::Vec3d(0.0, 0.0, 9.80665);
+            for (const auto& pt : prim_raw.points) {
+                const math::Vec3d p_body = rig.T_imu_lidar.transform(math::Vec3d(pt.x, pt.y, pt.z));
+                const math::Vec3d p_sec = T_sec_from_body.transform(p_body);
+                core::LidarPointXYZIRT sp = pt;
+                sp.x = p_sec.x; sp.y = p_sec.y; sp.z = p_sec.z;
+                sp.timestamp_sec = sec.frame.timestamp_start_sec + 0.05;
+                sp.range_m = static_cast<float>(p_sec.norm());
+                sec.frame.points.push_back(sp);
+            }
+            b.extra_lidar_frames.push_back(sec);
+
+            core::LidarFrame body, world;
+            slam::EstimatorMetrics met;
+            CHECK(engine.processUniversalBundle(b, body, world, met));
+        }
+        auto cal_map = engine.getLidarExtrinsicStatuses();
+        CHECK(cal_map.count("lidar_2") == 1);
+        CHECK(cal_map["lidar_2"].locked);
+        CHECK(cal_map["lidar_2"].rmse_m < 0.03);
+        const math::SE3d err = T_true_body_sec.inverse() * cal_map["lidar_2"].T_primary_sensor;
+        CHECK(err.so3.log().norm() * math::kRadToDeg < 3.0);
+        CHECK(err.t.norm() < 0.06);
+        CHECK(engine.getCurrentState().T_world_body.t.norm() < 0.05);
+    }
+
+    // 7. Regression: Late IMU arrival on Sweep 1 after IMU-empty Sweep 0 on a 35-deg tilted rig must level gravity!
+    {
+        slam::AvSlamEngine engine;
+        const math::SO3d R_tilt = math::SO3d::exp(math::Vec3d(0.0, 35.0 * math::kDegToRad, 0.0));
+        const math::Vec3d g_tilted_body = R_tilt.inverse() * math::Vec3d(0.0, 0.0, 9.80665);
+        for (int i = 0; i < 4; ++i) {
+            sync::SyncBundle b;
+            b.lidar_frame = makeRoomSweep(static_cast<uint64_t>(i + 1), i * 0.1);
+            if (i >= 1) {
+                for (int k = 0; k < 25; ++k) {
+                    core::ImuMeasurement m;
+                    m.timestamp_sec = i * 0.1 + k * 0.004;
+                    m.accel_mps2 = g_tilted_body;
+                    b.imu_measurements.push_back(m);
+                }
+            }
+            core::LidarFrame body, world;
+            slam::EstimatorMetrics met;
+            CHECK(engine.processBundle(b, body, world, met));
+        }
+        // World up mapped into body should now align with tilted gravity (~35 deg from body Z), NOT Identity 0 deg!
+        const math::Vec3d world_z_in_body = engine.getCurrentState().T_world_body.so3.inverse() * math::Vec3d(0.0, 0.0, 1.0);
+        const double align_err_deg = std::acos(std::clamp(world_z_in_body.dot(g_tilted_body.normalized()), -1.0, 1.0)) * math::kRadToDeg;
+        CHECK(align_err_deg < 3.0);
+    }
+
+    std::printf("[PASS] Unified Sensor-Agnostic AV-SLAM Test (LiDAR+IMU+RTK, Depth-Only, Mono, Standalone LiDAR-2, Dual-LiDAR 3D Lock, Late-IMU Gravity, %zu profiles)\n",
                 catalog.size());
     return 0;
 }

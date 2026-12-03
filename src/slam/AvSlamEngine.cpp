@@ -88,6 +88,7 @@ void AvSlamEngine::reset() {
     surfel_map_.clear();
     init_imu_accum_.clear();
     has_last_imu_ = false;
+    imu_gravity_initialized_ = false;
     preintegrator_.setAccelScale(1.0);
     trajectory_.clear();
     recent_pose_history_.clear();
@@ -1091,11 +1092,29 @@ bool AvSlamEngine::processSingleSweep(const sync::SyncBundle& bundle,
 
     if (state_.status == core::TrackingStatus::UNINITIALIZED ||
         state_.status == core::TrackingStatus::INITIALIZING_IMU) {
-        if (!initializeImuGravity(bundle.imu_measurements)) {
-            if (!bundle.imu_measurements.empty()) return false;
+        if (!bundle.imu_measurements.empty()) {
+            if (!initializeImuGravity(bundle.imu_measurements)) {
+                return false;
+            }
+            imu_gravity_initialized_ = true;
+        } else {
+            // Allow immediate IMU-less startup (Depth-only / IMU-disabled scans), but keep
+            // imu_gravity_initialized_=false so late-arriving IMU packets on Sweep 1..5 properly
+            // level gravity instead of shearing a tilted handheld scan!
             state_.timestamp_sec = bundle.lidar_frame.timestamp_end_sec;
             state_.status = core::TrackingStatus::TRACKING_LIO;
         }
+    } else if (!imu_gravity_initialized_ && !bundle.imu_measurements.empty() && trajectory_.size() <= 5) {
+        // Late IMU packets arrived right after an IMU-empty Sweep 0: initialize true gravity cleanly
+        // and discard the 1-5 un-leveled warmup sweeps so the room never tilts 30+ deg!
+        if (!initializeImuGravity(bundle.imu_measurements)) {
+            return false;
+        }
+        imu_gravity_initialized_ = true;
+        surfel_map_.clear();
+        trajectory_.clear();
+        recent_pose_history_.clear();
+        has_first_keyframe_ = false;
     }
 
     // 1. On-Manifold IMU Preintegration + Single Sweep-Level Covariance Propagation + Twist Deskewing
@@ -1103,15 +1122,17 @@ bool AvSlamEngine::processSingleSweep(const sync::SyncBundle& bundle,
     const core::SlamState state_prev = state_;
     std::vector<MotionKnot> motion_knots;
     core::SlamState predicted_state;
+    static const std::vector<core::ImuMeasurement> kEmptyImus;
+    const auto& active_imus = imu_gravity_initialized_ ? bundle.imu_measurements : kEmptyImus;
     const PreintegratedImuFactor preint = preintegrator_.preintegrateInterval(
         state_prev,
-        bundle.imu_measurements,
-        has_last_imu_ ? &last_imu_ : nullptr,
+        active_imus,
+        (imu_gravity_initialized_ && has_last_imu_) ? &last_imu_ : nullptr,
         bundle.lidar_frame.timestamp_end_sec,
         predicted_state,
         motion_knots);
 
-    if (!bundle.imu_measurements.empty()) {
+    if (imu_gravity_initialized_ && !bundle.imu_measurements.empty()) {
         last_imu_ = bundle.imu_measurements.back();
         has_last_imu_ = true;
     }

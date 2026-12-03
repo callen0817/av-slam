@@ -30,7 +30,12 @@ struct ExtrinsicLidarInput {
     std::string sensor_id;
     core::LidarFrame frame;
     math::SE3d T_primary_sensor{math::SE3d::Identity()};
-    bool auto_calibrate_extrinsic{true};  // Automatically align to primary LiDAR via 12-yaw GICP on overlap!
+    bool auto_calibrate_extrinsic{true};  // Automatically align to primary LiDAR via 3D GICP on overlap!
+    double host_receive_time_sec{0.0};    // Host steady clock timestamp for staleness gating (avoids cross-sensor clock skew)
+    math::SE3d T_sec_imu_lidar{math::SE3d::Identity()};
+    bool has_sec_factory_calib{false};
+    math::Vec3d sec_gravity_body{0.0, 0.0, 0.0};  // Optional mean accel vector from secondary LiDAR's own IMU
+    bool has_sec_gravity{false};
 };
 
 struct LidarExtrinsicCalibStatus {
@@ -40,6 +45,8 @@ struct LidarExtrinsicCalibStatus {
     double overlap_ratio{0.0};
     size_t attempts{0};
     size_t consecutive_failures{0};
+    size_t confirm_count{0};
+    math::SE3d pending_T_primary_sensor{math::SE3d::Identity()};
 };
 
 // Additional RGB camera input with extrinsic transform relative to the primary LiDAR/body frame
@@ -62,6 +69,7 @@ struct ExtrinsicDepthInput {
 struct UniversalSensorBundle {
     uint64_t sequence_id{0};
     double timestamp_sec{0.0};
+    double host_receive_time_sec{0.0};
     std::optional<core::LidarFrame> lidar_frame;
     std::vector<ExtrinsicLidarInput> extra_lidar_frames;
     std::optional<sensors::DepthFrame> depth_frame;
@@ -162,6 +170,9 @@ private:
     // Monocular-only & optical-flow helper state
     bool has_prev_mono_frame_{false};
     core::RgbFrame prev_mono_frame_{};
+    bool has_mono_anchor_kf_{false};
+    core::RgbFrame mono_anchor_kf_rgb_{};
+    math::SE3d mono_anchor_kf_pose_{math::SE3d::Identity()};
     core::SlamState mono_state_{};
     math::SE3d last_mono_kf_pose_{math::SE3d::Identity()};
     bool has_mono_kf_{false};

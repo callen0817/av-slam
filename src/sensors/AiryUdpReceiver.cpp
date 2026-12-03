@@ -144,9 +144,40 @@ void AiryUdpReceiver::setSecondaryFrameCallback(SecondaryFrameCallback on_second
     on_secondary_frame_ = std::move(on_secondary_frame);
 }
 
+void AiryUdpReceiver::setSecondaryImuCallback(SecondaryImuCallback on_secondary_imu) {
+    std::lock_guard<std::mutex> lock(decoder_mutex_);
+    on_secondary_imu_ = std::move(on_secondary_imu);
+}
+
+void AiryUdpReceiver::setSecondaryDifopCallback(SecondaryDifopCallback on_secondary_difop) {
+    std::lock_guard<std::mutex> lock(decoder_mutex_);
+    on_secondary_difop_ = std::move(on_secondary_difop);
+}
+
 void AiryUdpReceiver::setMultiSourceDemuxEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(decoder_mutex_);
     multi_source_demux_ = enabled;
+}
+
+void AiryUdpReceiver::setExpectedPrimaryIp(const std::string& expected_ip, bool strict_match) {
+    std::lock_guard<std::mutex> lock(decoder_mutex_);
+    expected_primary_ip_ = expected_ip;
+    strict_primary_ip_ = strict_match;
+    if (strict_match && !expected_ip.empty()) {
+        primary_source_ip_ = expected_ip;
+    } else if (!expected_ip.empty() && !primary_source_ip_.empty() && primary_source_ip_ != expected_ip) {
+        primary_source_ip_.clear();
+    }
+}
+
+void AiryUdpReceiver::setSecondaryReservedIps(const std::vector<std::string>& reserved_ips) {
+    std::lock_guard<std::mutex> lock(decoder_mutex_);
+    secondary_reserved_ips_ = reserved_ips;
+    if (!primary_source_ip_.empty() &&
+        std::find(secondary_reserved_ips_.begin(), secondary_reserved_ips_.end(), primary_source_ip_) !=
+            secondary_reserved_ips_.end()) {
+        primary_source_ip_.clear();
+    }
 }
 
 void AiryUdpReceiver::updateConfig(const AiryNetworkConfig& config) {
@@ -356,6 +387,7 @@ void AiryUdpReceiver::receiveLoop() {
 #endif
 
     auto openUdpSocket = [](uint16_t port) -> SockType {
+        if (port == 0) return kInvalidSock;
         SockType s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (s == kInvalidSock) return kInvalidSock;
         int reuse = 1;
@@ -423,8 +455,16 @@ void AiryUdpReceiver::receiveLoop() {
                 if (primary_source_ip_.empty()) primary_source_ip_ = src_ip;
                 return true;
             }
+            if (strict_primary_ip_ && !expected_primary_ip_.empty()) {
+                return (src_ip == expected_primary_ip_);
+            }
+            const bool is_reserved_secondary =
+                (std::find(secondary_reserved_ips_.begin(), secondary_reserved_ips_.end(), src_ip) !=
+                 secondary_reserved_ips_.end());
+            if (is_reserved_secondary && src_ip != expected_primary_ip_) {
+                return false;
+            }
             if (primary_source_ip_.empty()) {
-                // Prefer configured primary sensor_ip if it matches; otherwise lock to first active Airy IP
                 primary_source_ip_ = src_ip;
                 return true;
             }
@@ -480,6 +520,7 @@ void AiryUdpReceiver::receiveLoop() {
                 bool ok = false;
                 bool is_primary = true;
                 DifopCallback cb;
+                SecondaryDifopCallback sec_cb;
                 {
                     std::lock_guard<std::mutex> lock(decoder_mutex_);
                     is_primary = isPrimarySenderLocked(src_ip);
@@ -495,11 +536,13 @@ void AiryUdpReceiver::receiveLoop() {
                         cb = on_difop_;
                     } else {
                         // Decode secondary Airy's own factory calibration into its dedicated decoder
-                        extra_decoders_[src_ip].decodeDifopPacket(buf, static_cast<size_t>(n), cal);
+                        ok = extra_decoders_[src_ip].decodeDifopPacket(buf, static_cast<size_t>(n), cal);
+                        sec_cb = on_secondary_difop_;
                     }
                 }
-                if (is_primary && ok && cb) {
-                    cb(cal);
+                if (ok) {
+                    if (is_primary && cb) cb(cal);
+                    else if (!is_primary && sec_cb) sec_cb(src_ip, cal);
                 }
             }
         }
@@ -515,6 +558,7 @@ void AiryUdpReceiver::receiveLoop() {
                 bool ok = false;
                 bool is_primary = true;
                 ImuCallback cb;
+                SecondaryImuCallback sec_cb;
                 {
                     std::lock_guard<std::mutex> lock(decoder_mutex_);
                     is_primary = isPrimarySenderLocked(src_ip);
@@ -524,10 +568,14 @@ void AiryUdpReceiver::receiveLoop() {
                         }
                         ok = decoder_.decodeImuPacket(buf, static_cast<size_t>(n), imu);
                         cb = on_imu_;
+                    } else {
+                        ok = extra_decoders_[src_ip].decodeImuPacket(buf, static_cast<size_t>(n), imu);
+                        sec_cb = on_secondary_imu_;
                     }
                 }
-                if (is_primary && ok && cb) {
-                    cb(imu);
+                if (ok) {
+                    if (is_primary && cb) cb(imu);
+                    else if (!is_primary && sec_cb) sec_cb(src_ip, imu);
                 }
             }
         }
