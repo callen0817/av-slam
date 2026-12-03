@@ -1117,6 +1117,11 @@ bool AvSlamEngine::processSingleSweep(const sync::SyncBundle& bundle,
         has_first_keyframe_ = false;
     }
 
+    // Guard against uninitialized timestamp_sec (e.g. after resetPose() before first sweep)
+    if (state_.timestamp_sec <= 0.0) {
+        state_.timestamp_sec = bundle.lidar_frame.timestamp_end_sec;
+    }
+
     // 1. On-Manifold IMU Preintegration + Single Sweep-Level Covariance Propagation + Twist Deskewing
     const auto t_pre_0 = std::chrono::steady_clock::now();
     const core::SlamState state_prev = state_;
