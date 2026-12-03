@@ -879,9 +879,11 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
     // our proprietary multi-view triangulation + auxiliary sparse features/planes.
     // =========================================================================
     if (vio_prior.valid) {
+        math::SE3d clean_vio = vio_prior.T_world_body;
+        clean_vio.so3.normalize();
         if (!has_prev_ext_vio_) {
-            mono_state_.T_world_body = vio_prior.T_world_body;
-            prev_ext_vio_pose_ = vio_prior.T_world_body;
+            mono_state_.T_world_body = clean_vio;
+            prev_ext_vio_pose_ = clean_vio;
             has_prev_ext_vio_ = true;
             // Clear any pre-VIO Path B warmup keyframes/landmarks so VIO triangulation starts cleanly in VIO frame
             mono_keyframes_.clear();
@@ -889,16 +891,17 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
             mono_map_initialized_ = false;
             has_mono_anchor_kf_ = false;
         } else {
-            const math::SE3d dT = prev_ext_vio_pose_.inverse() * vio_prior.T_world_body;
+            const math::SE3d dT = prev_ext_vio_pose_.inverse() * clean_vio;
             const double step_m = dT.t.norm();
             const double step_deg = dT.so3.log().norm() * math::kRadToDeg;
             if (std::isfinite(step_m) && step_m < 0.75 && step_deg < 35.0) {
                 mono_state_.T_world_body = mono_state_.T_world_body * dT;
+                mono_state_.T_world_body.so3.normalize();
                 if (dt_frame > 1e-4) {
                     mono_vel_world_ = (mono_state_.T_world_body.so3 * dT.t) * (1.0 / dt_frame);
                 }
             }
-            prev_ext_vio_pose_ = vio_prior.T_world_body;
+            prev_ext_vio_pose_ = clean_vio;
         }
 
         // 1. Fuse platform sparse 3D features & detected architectural surface points (e.g. ARKit features + planes)

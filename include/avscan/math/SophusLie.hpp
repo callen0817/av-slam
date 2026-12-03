@@ -282,6 +282,27 @@ struct SO3d {
     explicit SO3d(const Mat3d& R_) : R(R_) {}
     explicit SO3d(const Quatd& q) : R(q.toRotationMatrix()) {}
 
+    // Gram-Schmidt orthonormalization onto SO(3) (guarantees unit columns & det(R) = +1)
+    void normalize() {
+        Vec3d c0(R(0, 0), R(1, 0), R(2, 0));
+        Vec3d c1(R(0, 1), R(1, 1), R(2, 1));
+        if (c0.norm() < 1e-9 || c1.norm() < 1e-9) {
+            R = Mat3d::Identity();
+            return;
+        }
+        c0 = c0.normalized();
+        c1 = (c1 - c0 * c0.dot(c1));
+        if (c1.norm() < 1e-9) {
+            R = Mat3d::Identity();
+            return;
+        }
+        c1 = c1.normalized();
+        Vec3d c2 = c0.cross(c1);
+        R(0, 0) = c0.x; R(1, 0) = c0.y; R(2, 0) = c0.z;
+        R(0, 1) = c1.x; R(1, 1) = c1.y; R(2, 1) = c1.z;
+        R(0, 2) = c2.x; R(1, 2) = c2.y; R(2, 2) = c2.z;
+    }
+
     static Mat3d hat(const Vec3d& w) {
         Mat3d W = Mat3d::Zero();
         W(0, 1) = -w.z; W(0, 2) =  w.y;
