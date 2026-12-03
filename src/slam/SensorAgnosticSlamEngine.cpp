@@ -528,49 +528,86 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
             sync_bundle.lidar_frame.timestamp_start_sec = bundle.timestamp_sec;
             sync_bundle.lidar_frame.timestamp_end_sec = bundle.timestamp_sec;
         }
-        // Multi-LiDAR Fusion + Real-Time Automatic LiDAR-to-LiDAR GICP Auto-Calibration:
-        // Automatically finds overlapping points between Secondary LiDAR and Primary LiDAR,
-        // locks T_primary_sensor via 12-yaw coarse-to-fine GICP, and fuses sweeps cleanly!
+        // Multi-LiDAR Fusion + Real-Time 3D Tilt & Yaw LiDAR-to-LiDAR GICP Auto-Calibration:
+        // 1. Searches pitch tilts (0, +45, -45, +90 deg — handles ScanAR 45° Airy vs iPad 0° Airy!) x 12 yaws.
+        // 2. NEVER dumps unaligned secondary points into Primary LiDAR ICP while !cal.locked (zero-drift guarantee!).
+        // 3. Continuously verifies & tracks T_primary_sensor per sweep so BOTH rigid multi-LiDAR mounts AND
+        //    separately handheld Dual-Airy rigs fuse cleanly without poisoning Primary odometry!
         for (const auto& ex : bundle.extra_lidar_frames) {
             if (ex.frame.points.empty()) continue;
             math::SE3d T_use = ex.T_primary_sensor;
+            bool verified_for_fusion = !has_primary_lidar || !ex.auto_calibrate_extrinsic;
 
             if (has_primary_lidar && ex.auto_calibrate_extrinsic && !ex.sensor_id.empty()) {
                 auto& cal = lidar_extrinsic_calib_[ex.sensor_id];
-                if (!cal.locked && sync_bundle.lidar_frame.points.size() >= 200 && ex.frame.points.size() >= 200) {
+                if (!cal.locked) {
                     cal.attempts++;
-                    std::vector<math::SE3d> guesses;
-                    guesses.push_back(ex.T_primary_sensor);
-                    for (int k = 0; k < 12; ++k) {
-                        double yaw = static_cast<double>(k) * (3.14159265358979323846 / 6.0);
-                        guesses.push_back(math::SE3d(math::SO3d::exp(math::Vec3d(0.0, 0.0, yaw)), ex.T_primary_sensor.t));
-                    }
-                    backend::GicpVerificationResult best_ver{};
-                    double best_score = 1e9;
-                    for (const auto& g : guesses) {
-                        auto ver = multi_lidar_gicp_.verifyLoopConstraint(
-                            ex.frame.points, sync_bundle.lidar_frame.points, g);
-                        if (ver.verified && ver.fitness_rmse_m <= 0.08 && ver.inlier_overlap_ratio >= 0.35) {
-                            double sc = ver.fitness_rmse_m / std::max(0.1, ver.inlier_overlap_ratio);
-                            if (sc < best_score) {
-                                best_score = sc;
-                                best_ver = ver;
-                                if (ver.fitness_rmse_m <= 0.04 && ver.inlier_overlap_ratio >= 0.55) break;
+                    // Throttle full 3D search to every 4th secondary sweep so 10 Hz Primary LIO never stalls
+                    if ((cal.attempts == 1 || (cal.attempts % 4 == 0)) &&
+                        sync_bundle.lidar_frame.points.size() >= 200 && ex.frame.points.size() >= 200) {
+                        std::vector<math::SE3d> guesses;
+                        guesses.push_back(ex.T_primary_sensor);
+                        const double pitch_degs[] = {0.0, 45.0, -45.0, 90.0};
+                        for (double p_deg : pitch_degs) {
+                            const math::SO3d R_pitch = math::SO3d::exp(math::Vec3d(0.0, p_deg * math::kDegToRad, 0.0));
+                            const int n_yaw = (p_deg == 0.0) ? 12 : 8;
+                            for (int k = 0; k < n_yaw; ++k) {
+                                double yaw = static_cast<double>(k) * (2.0 * 3.14159265358979323846 / static_cast<double>(n_yaw));
+                                math::SO3d R_yaw = math::SO3d::exp(math::Vec3d(0.0, 0.0, yaw));
+                                guesses.push_back(math::SE3d(R_yaw * R_pitch, ex.T_primary_sensor.t));
                             }
                         }
+                        backend::GicpVerificationResult best_ver{};
+                        double best_score = 1e9;
+                        for (const auto& g : guesses) {
+                            auto ver = multi_lidar_gicp_.verifyLoopConstraint(
+                                ex.frame.points, sync_bundle.lidar_frame.points, g);
+                            if (ver.verified && ver.fitness_rmse_m <= 0.075 && ver.inlier_overlap_ratio >= 0.38) {
+                                double sc = ver.fitness_rmse_m / std::max(0.1, ver.inlier_overlap_ratio);
+                                if (sc < best_score) {
+                                    best_score = sc;
+                                    best_ver = ver;
+                                    if (ver.fitness_rmse_m <= 0.045 && ver.inlier_overlap_ratio >= 0.50) break;
+                                }
+                            }
+                        }
+                        if (best_ver.verified) {
+                            cal.T_primary_sensor = best_ver.T_target_source;
+                            cal.rmse_m = best_ver.fitness_rmse_m;
+                            cal.overlap_ratio = best_ver.inlier_overlap_ratio;
+                            cal.consecutive_failures = 0;
+                            cal.locked = true;
+                        }
                     }
-                    if (best_ver.verified) {
-                        cal.T_primary_sensor = best_ver.T_target_source;
-                        cal.rmse_m = best_ver.fitness_rmse_m;
-                        cal.overlap_ratio = best_ver.inlier_overlap_ratio;
-                        cal.locked = true;
+                    if (!cal.locked) {
+                        // CRITICAL ZERO-DRIFT GUARD: Never dump unaligned secondary points into Primary ICP!
+                        continue;
                     }
-                }
-                if (cal.locked) {
                     T_use = cal.T_primary_sensor;
+                    verified_for_fusion = true;
+                } else {
+                    // Already locked: fast single-guess per-frame verification & relative-motion tracking
+                    auto ver = multi_lidar_gicp_.verifyLoopConstraint(
+                        ex.frame.points, sync_bundle.lidar_frame.points, cal.T_primary_sensor);
+                    if (ver.verified && ver.fitness_rmse_m <= 0.08 && ver.inlier_overlap_ratio >= 0.30) {
+                        cal.T_primary_sensor = ver.T_target_source;
+                        cal.rmse_m = ver.fitness_rmse_m;
+                        cal.overlap_ratio = ver.inlier_overlap_ratio;
+                        cal.consecutive_failures = 0;
+                        T_use = cal.T_primary_sensor;
+                        verified_for_fusion = true;
+                    } else {
+                        cal.consecutive_failures++;
+                        if (cal.consecutive_failures >= 8) {
+                            cal.locked = false;
+                            cal.consecutive_failures = 0;
+                        }
+                        continue; // Skip unaligned sweep so Primary Airy odometry stays rock-solid
+                    }
                 }
             }
 
+            if (!verified_for_fusion) continue;
             sync_bundle.lidar_frame.points.reserve(sync_bundle.lidar_frame.points.size() + ex.frame.points.size());
             for (const auto& pt : ex.frame.points) {
                 core::LidarPointXYZIRT tp = pt;

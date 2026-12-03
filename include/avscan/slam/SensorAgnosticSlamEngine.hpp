@@ -39,6 +39,7 @@ struct LidarExtrinsicCalibStatus {
     double rmse_m{0.0};
     double overlap_ratio{0.0};
     size_t attempts{0};
+    size_t consecutive_failures{0};
 };
 
 // Additional RGB camera input with extrinsic transform relative to the primary LiDAR/body frame
