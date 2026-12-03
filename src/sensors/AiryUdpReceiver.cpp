@@ -1,4 +1,5 @@
 #include "avscan/sensors/AiryUdpReceiver.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 
@@ -136,6 +137,46 @@ void AiryUdpReceiver::setCallbacks(FrameCallback on_frame, ImuCallback on_imu, D
     on_frame_ = std::move(on_frame);
     on_imu_ = std::move(on_imu);
     on_difop_ = std::move(on_difop);
+}
+
+void AiryUdpReceiver::setSecondaryFrameCallback(SecondaryFrameCallback on_secondary_frame) {
+    std::lock_guard<std::mutex> lock(decoder_mutex_);
+    on_secondary_frame_ = std::move(on_secondary_frame);
+}
+
+void AiryUdpReceiver::setMultiSourceDemuxEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(decoder_mutex_);
+    multi_source_demux_ = enabled;
+}
+
+void AiryUdpReceiver::updateConfig(const AiryNetworkConfig& config) {
+    const bool was_running = running_.load();
+    if (was_running) stop();
+    {
+        std::lock_guard<std::mutex> lock(decoder_mutex_);
+        config_ = config;
+        primary_source_ip_.clear();
+        extra_decoders_.clear();
+        extra_frame_counts_.clear();
+        discovered_ips_.clear();
+    }
+    if (was_running) start();
+}
+
+std::vector<std::string> AiryUdpReceiver::discoveredSourceIps() const {
+    std::lock_guard<std::mutex> lock(decoder_mutex_);
+    return discovered_ips_;
+}
+
+std::string AiryUdpReceiver::primarySourceIp() const {
+    std::lock_guard<std::mutex> lock(decoder_mutex_);
+    return primary_source_ip_;
+}
+
+uint64_t AiryUdpReceiver::secondaryFrameCountForIp(const std::string& ip) const {
+    std::lock_guard<std::mutex> lock(decoder_mutex_);
+    auto it = extra_frame_counts_.find(ip);
+    return (it != extra_frame_counts_.end()) ? it->second : 0;
 }
 
 bool AiryUdpReceiver::start() {
@@ -365,66 +406,127 @@ void AiryUdpReceiver::receiveLoop() {
         double now_sec = std::chrono::duration<double>(
             std::chrono::system_clock::now().time_since_epoch()).count();
 
+        auto extractSrcIp = [](const sockaddr_in& addr) -> std::string {
+            char ipbuf[INET_ADDRSTRLEN]{};
+            if (inet_ntop(AF_INET, &addr.sin_addr, ipbuf, sizeof(ipbuf))) {
+                return std::string(ipbuf);
+            }
+            return std::string();
+        };
+
+        auto isPrimarySenderLocked = [&](const std::string& src_ip) -> bool {
+            if (src_ip.empty()) return true;
+            if (std::find(discovered_ips_.begin(), discovered_ips_.end(), src_ip) == discovered_ips_.end()) {
+                discovered_ips_.push_back(src_ip);
+            }
+            if (!multi_source_demux_) {
+                if (primary_source_ip_.empty()) primary_source_ip_ = src_ip;
+                return true;
+            }
+            if (primary_source_ip_.empty()) {
+                // Prefer configured primary sensor_ip if it matches; otherwise lock to first active Airy IP
+                primary_source_ip_ = src_ip;
+                return true;
+            }
+            return (src_ip == primary_source_ip_);
+        };
+
         if (msop_sock != kInvalidSock && FD_ISSET(msop_sock, &rfds)) {
-            int n = recvfrom(msop_sock, reinterpret_cast<char*>(buf), sizeof(buf), 0, nullptr, nullptr);
+            sockaddr_in src_addr{};
+            socklen_t src_len = sizeof(src_addr);
+            int n = recvfrom(msop_sock, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+                             reinterpret_cast<sockaddr*>(&src_addr), &src_len);
             if (n > 0) {
-                if (recorder_.isOpen()) {
-                    recorder_.writeRecord(RawRecordType::MSOP_PACKET, now_sec, buf, static_cast<size_t>(n));
-                }
+                const std::string src_ip = extractSrcIp(src_addr);
                 std::vector<core::LidarPointXYZIRT> pkt_pts;
                 bool sweep_done = false;
                 core::LidarFrame completed_frame;
+                bool is_primary = true;
                 FrameCallback cb;
+                SecondaryFrameCallback sec_cb;
                 {
                     std::lock_guard<std::mutex> lock(decoder_mutex_);
-                    decoder_.decodeMsopPacket(buf, static_cast<size_t>(n), pkt_pts, sweep_done, completed_frame);
-                    cb = on_frame_;
+                    is_primary = isPrimarySenderLocked(src_ip);
+                    if (is_primary) {
+                        if (recorder_.isOpen()) {
+                            recorder_.writeRecord(RawRecordType::MSOP_PACKET, now_sec, buf, static_cast<size_t>(n));
+                        }
+                        decoder_.decodeMsopPacket(buf, static_cast<size_t>(n), pkt_pts, sweep_done, completed_frame);
+                        cb = on_frame_;
+                    } else {
+                        auto& sec_dec = extra_decoders_[src_ip];
+                        sec_dec.decodeMsopPacket(buf, static_cast<size_t>(n), pkt_pts, sweep_done, completed_frame);
+                        if (sweep_done) {
+                            extra_frame_counts_[src_ip]++;
+                        }
+                        sec_cb = on_secondary_frame_;
+                    }
                 }
-                if (sweep_done && cb) {
-                    cb(completed_frame);
+                if (sweep_done) {
+                    if (is_primary && cb) cb(completed_frame);
+                    else if (!is_primary && sec_cb) sec_cb(src_ip, completed_frame);
                 }
             }
         }
 
         if (difop_sock != kInvalidSock && FD_ISSET(difop_sock, &rfds)) {
-            int n = recvfrom(difop_sock, reinterpret_cast<char*>(buf), sizeof(buf), 0, nullptr, nullptr);
+            sockaddr_in src_addr{};
+            socklen_t src_len = sizeof(src_addr);
+            int n = recvfrom(difop_sock, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+                             reinterpret_cast<sockaddr*>(&src_addr), &src_len);
             if (n > 0) {
-                if (recorder_.isOpen()) {
-                    recorder_.writeRecord(RawRecordType::DIFOP_PACKET, now_sec, buf, static_cast<size_t>(n));
-                }
+                const std::string src_ip = extractSrcIp(src_addr);
                 core::AiryFactoryCalibration cal;
                 bool ok = false;
+                bool is_primary = true;
                 DifopCallback cb;
                 {
                     std::lock_guard<std::mutex> lock(decoder_mutex_);
-                    ok = decoder_.decodeDifopPacket(buf, static_cast<size_t>(n), cal);
-                    if (ok && static_cast<size_t>(n) == AiryDecoder::kDifopPacketSize) {
-                        std::memcpy(last_raw_difop_.data(), buf, AiryDecoder::kDifopPacketSize);
-                        has_raw_difop_ = true;
+                    is_primary = isPrimarySenderLocked(src_ip);
+                    if (is_primary) {
+                        if (recorder_.isOpen()) {
+                            recorder_.writeRecord(RawRecordType::DIFOP_PACKET, now_sec, buf, static_cast<size_t>(n));
+                        }
+                        ok = decoder_.decodeDifopPacket(buf, static_cast<size_t>(n), cal);
+                        if (ok && static_cast<size_t>(n) == AiryDecoder::kDifopPacketSize) {
+                            std::memcpy(last_raw_difop_.data(), buf, AiryDecoder::kDifopPacketSize);
+                            has_raw_difop_ = true;
+                        }
+                        cb = on_difop_;
+                    } else {
+                        // Decode secondary Airy's own factory calibration into its dedicated decoder
+                        extra_decoders_[src_ip].decodeDifopPacket(buf, static_cast<size_t>(n), cal);
                     }
-                    cb = on_difop_;
                 }
-                if (ok && cb) {
+                if (is_primary && ok && cb) {
                     cb(cal);
                 }
             }
         }
 
         if (imu_sock != kInvalidSock && FD_ISSET(imu_sock, &rfds)) {
-            int n = recvfrom(imu_sock, reinterpret_cast<char*>(buf), sizeof(buf), 0, nullptr, nullptr);
+            sockaddr_in src_addr{};
+            socklen_t src_len = sizeof(src_addr);
+            int n = recvfrom(imu_sock, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+                             reinterpret_cast<sockaddr*>(&src_addr), &src_len);
             if (n > 0) {
-                if (recorder_.isOpen()) {
-                    recorder_.writeRecord(RawRecordType::IMU_PACKET, now_sec, buf, static_cast<size_t>(n));
-                }
+                const std::string src_ip = extractSrcIp(src_addr);
                 core::ImuMeasurement imu;
                 bool ok = false;
+                bool is_primary = true;
                 ImuCallback cb;
                 {
                     std::lock_guard<std::mutex> lock(decoder_mutex_);
-                    ok = decoder_.decodeImuPacket(buf, static_cast<size_t>(n), imu);
-                    cb = on_imu_;
+                    is_primary = isPrimarySenderLocked(src_ip);
+                    if (is_primary) {
+                        if (recorder_.isOpen()) {
+                            recorder_.writeRecord(RawRecordType::IMU_PACKET, now_sec, buf, static_cast<size_t>(n));
+                        }
+                        ok = decoder_.decodeImuPacket(buf, static_cast<size_t>(n), imu);
+                        cb = on_imu_;
+                    }
                 }
-                if (ok && cb) {
+                if (is_primary && ok && cb) {
                     cb(imu);
                 }
             }

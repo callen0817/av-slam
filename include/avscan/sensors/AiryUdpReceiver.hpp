@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace avscan {
@@ -55,6 +56,7 @@ private:
 class AiryUdpReceiver {
 public:
     using FrameCallback = std::function<void(const core::LidarFrame&)>;
+    using SecondaryFrameCallback = std::function<void(const std::string& src_ip, const core::LidarFrame&)>;
     using ImuCallback = std::function<void(const core::ImuMeasurement&)>;
     using DifopCallback = std::function<void(const core::AiryFactoryCalibration&)>;
 
@@ -62,6 +64,9 @@ public:
     ~AiryUdpReceiver();
 
     void setCallbacks(FrameCallback on_frame, ImuCallback on_imu, DifopCallback on_difop);
+    void setSecondaryFrameCallback(SecondaryFrameCallback on_secondary_frame);
+    void setMultiSourceDemuxEnabled(bool enabled);
+    void updateConfig(const AiryNetworkConfig& config);
 
     bool start();
     void stop();
@@ -75,6 +80,9 @@ public:
 
     AiryPacketStats getPacketStats() const;
     core::AiryFactoryCalibration getCalibration() const;
+    std::vector<std::string> discoveredSourceIps() const;
+    std::string primarySourceIp() const;
+    uint64_t secondaryFrameCountForIp(const std::string& ip) const;
 
     // Live hardware mode switching: updates decoder tuning & sends UCWP UDP packet to Airy
     bool applyEnvironmentMode(AiryEnvironmentMode mode, std::string& out_status);
@@ -87,11 +95,17 @@ private:
     AiryNetworkConfig config_;
     mutable std::mutex decoder_mutex_;
     AiryDecoder decoder_;
+    std::unordered_map<std::string, AiryDecoder> extra_decoders_;
+    std::unordered_map<std::string, uint64_t> extra_frame_counts_;
+    std::vector<std::string> discovered_ips_;
+    std::string primary_source_ip_;
+    bool multi_source_demux_{true};
     RawSensorRecorder recorder_;
     std::array<uint8_t, AiryDecoder::kDifopPacketSize> last_raw_difop_{};
     bool has_raw_difop_{false};
 
     FrameCallback on_frame_;
+    SecondaryFrameCallback on_secondary_frame_;
     ImuCallback on_imu_;
     DifopCallback on_difop_;
 
