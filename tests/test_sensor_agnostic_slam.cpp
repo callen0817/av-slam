@@ -237,7 +237,152 @@ int main() {
         CHECK(align_err_deg < 3.0);
     }
 
-    std::printf("[PASS] Unified Sensor-Agnostic AV-SLAM Test (LiDAR+IMU+RTK, Depth-Only, Mono, Standalone LiDAR-2, Dual-LiDAR 3D Lock, Late-IMU Gravity, %zu profiles)\n",
+    // 8. Clean-Room Monocular Landmark-Map PnP SLAM: Pure-Rotation Guard + Epipolar Bootstrap + 6-DOF Huber-PnP
+    {
+        auto renderWallView = [](const math::SE3d& T_wb, uint64_t fid, double ts) {
+            core::RgbFrame rgb;
+            const int W = 240, H = 180;
+            const double fx = 180.0, fy = 180.0, cx = 120.0, cy = 90.0;
+            rgb.frame_id = fid;
+            rgb.timestamp_sec = ts;
+            rgb.intrinsics = {W, H, fx, fy, cx, cy, {0,0,0,0,0}};
+            rgb.gray_bytes.assign(static_cast<size_t>(W * H), 30);
+            rgb.rgb_bytes.assign(static_cast<size_t>(W * H * 3), 30);
+            const math::SE3d T_bw = T_wb.inverse();
+            // Project a rich 3D textured checkerboard wall at X = 2.4 m (Y in [-2.2, 2.2], Z in [-1.5, 1.5])
+            for (int v = 0; v < H; ++v) {
+                for (int u = 0; u < W; ++u) {
+                    const math::Vec3d ray_b(1.0, -(u - cx) / fx, -(v - cy) / fy);
+                    const math::Vec3d ray_w = T_wb.so3 * ray_b;
+                    if (ray_w.x > 0.05) {
+                        const double s = (2.4 - T_wb.t.x) / ray_w.x;
+                        if (s > 0.2) {
+                            const math::Vec3d pw = T_wb.t + ray_w * s;
+                            const int cy_idx = static_cast<int>(std::floor((pw.y + 4.0) / 0.28));
+                            const int cz_idx = static_cast<int>(std::floor((pw.z + 4.0) / 0.28));
+                            // Non-repeating per-tile hash texture (realistic wall features, no periodic aliasing)
+                            const uint32_t h_tile = static_cast<uint32_t>(cy_idx * 73856093 ^ cz_idx * 19349663);
+                            const uint8_t base_lum = static_cast<uint8_t>(45 + (h_tile % 165));
+                            const double fy_loc = std::fmod(pw.y + 4.0, 0.28) / 0.28;
+                            const double fz_loc = std::fmod(pw.z + 4.0, 0.28) / 0.28;
+                            const bool dot = (std::abs(fy_loc - 0.5) < 0.18 && std::abs(fz_loc - 0.5) < 0.18);
+                            const uint8_t lum = dot ? static_cast<uint8_t>(255 - base_lum) : base_lum;
+                            const size_t pix = static_cast<size_t>(v * W + u);
+                            rgb.gray_bytes[pix] = lum;
+                            rgb.rgb_bytes[pix * 3 + 0] = lum;
+                            rgb.rgb_bytes[pix * 3 + 1] = static_cast<uint8_t>(std::min(255, lum + 10));
+                            rgb.rgb_bytes[pix * 3 + 2] = static_cast<uint8_t>(std::max(0, static_cast<int>(lum) - 10));
+                        }
+                    }
+                }
+            }
+            (void)T_bw;
+            return rgb;
+        };
+
+        slam::SensorAgnosticSlamEngine engine;
+        // Phase A: Pure in-place rotation (0 translation) -> must NOT hallucinate bogus 3D points!
+        for (int i = 0; i < 4; ++i) {
+            const double yaw = i * 0.03; // ~1.7 deg/step
+            math::SE3d T_gt(math::SO3d::exp(math::Vec3d(0.0, 0.0, yaw)), math::Vec3d(0.0, 0.0, 0.0));
+            slam::UniversalSensorBundle b;
+            b.sequence_id = static_cast<uint64_t>(i + 1);
+            b.timestamp_sec = i * 0.05;
+            b.rgb_frame = renderWallView(T_gt, b.sequence_id, b.timestamp_sec);
+            core::ImuMeasurement m;
+            m.timestamp_sec = b.timestamp_sec;
+            m.gyro_rads = {0.0, 0.0, (i == 0) ? 0.0 : 0.6};
+            m.accel_mps2 = {0.0, 0.0, 9.80665};
+            b.imu_measurements.push_back(m);
+            core::LidarFrame body, world;
+            slam::EstimatorMetrics met;
+            CHECK(engine.processUniversalBundle(b, body, world, met));
+            CHECK(world.points.empty()); // Pure-Rotation Guard active!
+        }
+        CHECK(engine.getCurrentState().T_world_body.t.norm() < 0.05);
+
+        // Phase B: Translate sideways along +Y (0 -> 0.60m) to trigger Epipolar Bootstrap + 6-DOF PnP tracking
+        size_t total_mono_pts = 0;
+        for (int i = 0; i < 12; ++i) {
+            const double y = i * 0.055;
+            math::SE3d T_gt(math::SO3d::exp(math::Vec3d(0.0, 0.0, 0.09)), math::Vec3d(0.0, y, 0.0));
+            slam::UniversalSensorBundle b;
+            b.sequence_id = static_cast<uint64_t>(10 + i);
+            b.timestamp_sec = 0.25 + i * 0.05;
+            b.rgb_frame = renderWallView(T_gt, b.sequence_id, b.timestamp_sec);
+            core::ImuMeasurement m;
+            m.timestamp_sec = b.timestamp_sec;
+            m.gyro_rads = {0.0, 0.0, 0.0};
+            m.accel_mps2 = {0.0, 0.0, 9.80665};
+            b.imu_measurements.push_back(m);
+            core::LidarFrame body, world;
+            slam::EstimatorMetrics met;
+            CHECK(engine.processUniversalBundle(b, body, world, met));
+            total_mono_pts += world.points.size();
+        }
+        CHECK(total_mono_pts >= 20);
+        CHECK(engine.getAgnosticStatus().mode_summary == "Monocular PnP AV-SLAM");
+        // Verify estimated trajectory moved smoothly along +Y (scale-normalized ~0.55m) with minimal X/Z drift
+        const math::Vec3d final_t = engine.getCurrentState().T_world_body.t;
+        CHECK(final_t.y > 0.35 && final_t.y < 0.85);
+        CHECK(std::abs(final_t.x) < 0.15);
+        CHECK(std::abs(final_t.z) < 0.15);
+    }
+
+    // 9. VIO-Guided Apple Native LiDAR Depth (iPhone 14 Pro) + Edge-Filter & Non-LiDAR VIO (iPad Air 4)
+    {
+        // 9A: Verify 8% depth-discontinuity flying-pixel filter removes edge bleed between 1.2m box & 3.5m wall
+        sensors::DepthFrame df;
+        df.width = 40; df.height = 30;
+        df.timestamp_sec = 0.1;
+        df.provider_type = sensors::DepthProviderType::APPLE_NATIVE_LIDAR;
+        df.units = sensors::DepthUnits::METERS;
+        df.is_metric_anchored = true;
+        df.intrinsics = {40, 30, 30.0, 30.0, 20.0, 15.0, {0,0,0,0,0}};
+        df.depth_data.assign(40 * 30, 3.5f);
+        df.confidence_data.assign(40 * 30, 1.0f);
+        for (int y = 8; y < 22; ++y)
+            for (int x = 10; x < 24; ++x)
+                df.depth_data[static_cast<size_t>(y * 40 + x)] = 1.2f;
+
+        auto filtered = sensors::LidarAnchoredDepthAligner::backProjectToPointCloud(df, std::nullopt, 1, 0.25f, 4.8f, 0.55f);
+        // Boundary pixels around the 1.2m/3.5m jump must be filtered out (< total 1200 pixels)
+        CHECK(filtered.size() > 800 && filtered.size() < 1140);
+
+        // 9B: Non-LiDAR iPad Air 4 VIO + RGB + sparse architectural plane points tracks exact metric VIO trajectory
+        slam::SensorAgnosticSlamEngine air4_engine;
+        size_t air4_pts = 0;
+        for (int i = 0; i < 6; ++i) {
+            slam::UniversalSensorBundle b;
+            b.sequence_id = static_cast<uint64_t>(i + 1);
+            b.timestamp_sec = i * 0.1;
+            core::RgbFrame rgb;
+            rgb.frame_id = b.sequence_id;
+            rgb.timestamp_sec = b.timestamp_sec;
+            rgb.intrinsics = {80, 60, 60.0, 60.0, 40.0, 30.0, {0,0,0,0,0}};
+            rgb.gray_bytes.assign(80 * 60, 128);
+            rgb.rgb_bytes.assign(80 * 60 * 3, 128);
+            b.rgb_frame = rgb;
+            b.external_vio_pose.valid = true;
+            b.external_vio_pose.high_confidence = true;
+            b.external_vio_pose.timestamp_sec = b.timestamp_sec;
+            b.external_vio_pose.T_world_body = math::SE3d(math::SO3d(), math::Vec3d(i * 0.15, 0.0, 0.0));
+            for (int k = 0; k < 20; ++k) {
+                core::LidarPointXYZIRT sp;
+                sp.x = 2.0; sp.y = -0.5 + k * 0.05; sp.z = -0.3; sp.range_m = 2.0f;
+                b.auxiliary_sparse_points_body.push_back(sp);
+            }
+            core::LidarFrame body, world;
+            slam::EstimatorMetrics met;
+            CHECK(air4_engine.processUniversalBundle(b, body, world, met));
+            air4_pts += world.points.size();
+        }
+        CHECK(air4_pts >= 100);
+        CHECK(air4_engine.getAgnosticStatus().mode_summary == "VIO + Multi-View AV-SLAM");
+        CHECK((air4_engine.getCurrentState().T_world_body.t - math::Vec3d(0.75, 0.0, 0.0)).norm() < 0.01);
+    }
+
+    std::printf("[PASS] Unified Sensor-Agnostic AV-SLAM Test (LiDAR+IMU+RTK, Depth-Only, Mono PnP, VIO-Depth, Standalone LiDAR-2, Dual-LiDAR 3D Lock, Late-IMU Gravity, %zu profiles)\n",
                 catalog.size());
     return 0;
 }

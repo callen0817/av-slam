@@ -64,12 +64,13 @@ static std::vector<GrayImageLevel> build3LevelPyramid(const std::vector<uint8_t>
 static bool trackPointPyramidalLK(const std::vector<GrayImageLevel>& pyr0,
                                   const std::vector<GrayImageLevel>& pyr1,
                                   double u0, double v0,
-                                  double& out_u1, double& out_v1) {
+                                  double& out_u1, double& out_v1,
+                                  double init_u1 = -1.0, double init_v1 = -1.0) {
     const int n_lvls = static_cast<int>(std::min(pyr0.size(), pyr1.size()));
     if (n_lvls <= 0) return false;
     double scale_top = static_cast<double>(1 << (n_lvls - 1));
-    double u = u0 / scale_top;
-    double v = v0 / scale_top;
+    double u = ((init_u1 >= 0.0) ? init_u1 : u0) / scale_top;
+    double v = ((init_v1 >= 0.0) ? init_v1 : v0) / scale_top;
 
     for (int lvl = n_lvls - 1; lvl >= 0; --lvl) {
         const auto& im0 = pyr0[static_cast<size_t>(lvl)];
@@ -129,8 +130,10 @@ static bool trackPointPyramidalLK(const std::vector<GrayImageLevel>& pyr0,
 }
 
 // Grid-spaced Shi-Tomasi corner extraction + 3-level Pyramidal Forward-Backward LK + MAD outlier rejection
+// Optional R_10_hint (rotation from frame 0 into frame 1) seeds coarse LK search for fast-pan immunity!
 std::vector<TrackedFeature> trackSparseFeaturesLK(const core::RgbFrame& prev_rgb,
-                                                  const core::RgbFrame& curr_rgb) {
+                                                  const core::RgbFrame& curr_rgb,
+                                                  const math::SO3d* R_10_hint = nullptr) {
     std::vector<TrackedFeature> tracked;
     const int w = curr_rgb.intrinsics.width;
     const int h = curr_rgb.intrinsics.height;
@@ -139,6 +142,11 @@ std::vector<TrackedFeature> trackSparseFeaturesLK(const core::RgbFrame& prev_rgb
         curr_rgb.gray_bytes.size() < static_cast<size_t>(w * h)) {
         return tracked;
     }
+
+    const double fx_h = std::max(50.0, curr_rgb.intrinsics.fx);
+    const double fy_h = std::max(50.0, curr_rgb.intrinsics.fy);
+    const double cx_h = (curr_rgb.intrinsics.cx > 1.0) ? curr_rgb.intrinsics.cx : (w * 0.5);
+    const double cy_h = (curr_rgb.intrinsics.cy > 1.0) ? curr_rgb.intrinsics.cy : (h * 0.5);
 
     auto pyr0 = build3LevelPyramid(prev_rgb.gray_bytes, w, h);
     auto pyr1 = build3LevelPyramid(curr_rgb.gray_bytes, w, h);
@@ -191,18 +199,29 @@ std::vector<TrackedFeature> trackSparseFeaturesLK(const core::RgbFrame& prev_rgb
         }
     }
 
-    // Track forward & verify backward consistency (eliminates drifting aperture/occlusion tracks!)
-    const double max_flow_px = std::max(40.0, static_cast<double>(w) * 0.16);
+    // Track forward (rotation-seeded when R_10_hint is available!) & verify backward consistency
+    const double max_flow_px = std::max(48.0, static_cast<double>(w) * 0.25);
     tracked.reserve(seeds.size());
     for (const auto& s : seeds) {
+        double init_u = s.u;
+        double init_v = s.v;
+        if (R_10_hint) {
+            const math::Vec3d r0_b(1.0, -(s.u - cx_h) / fx_h, -(s.v - cy_h) / fy_h);
+            const math::Vec3d r1_b = (*R_10_hint) * r0_b;
+            if (r1_b.x > 0.1) {
+                init_u = cx_h - fx_h * (r1_b.y / r1_b.x);
+                init_v = cy_h - fy_h * (r1_b.z / r1_b.x);
+                if (init_u < 4.0 || init_v < 4.0 || init_u > w - 5.0 || init_v > h - 5.0) continue;
+            }
+        }
         double u1 = 0.0, v1 = 0.0;
-        if (!trackPointPyramidalLK(pyr0, pyr1, s.u, s.v, u1, v1)) continue;
+        if (!trackPointPyramidalLK(pyr0, pyr1, s.u, s.v, u1, v1, init_u, init_v)) continue;
         const double du = u1 - s.u;
         const double dv = v1 - s.v;
         if (std::hypot(du, dv) > max_flow_px) continue;
 
         double u_back = 0.0, v_back = 0.0;
-        if (!trackPointPyramidalLK(pyr1, pyr0, u1, v1, u_back, v_back)) continue;
+        if (!trackPointPyramidalLK(pyr1, pyr0, u1, v1, u_back, v_back, s.u, s.v)) continue;
         if (std::hypot(u_back - s.u, v_back - s.v) > 1.75) continue;
 
         tracked.push_back({s.u, s.v, u1, v1, du, dv});
@@ -280,6 +299,307 @@ static bool triangulateTwoViewDepth(const math::Vec3d& ray0_w, const math::Vec3d
     return true;
 }
 
+// Project a 3D point in AV-SLAM FLU body frame (+X fwd, +Y left, +Z up) into image pixels
+static inline bool projectFluPoint(const math::Vec3d& p_b,
+                                   double fx, double fy, double cx, double cy,
+                                   double& out_u, double& out_v) {
+    if (p_b.x <= 0.15) return false;
+    out_u = cx - fx * (p_b.y / p_b.x);
+    out_v = cy - fy * (p_b.z / p_b.x);
+    return std::isfinite(out_u) && std::isfinite(out_v);
+}
+
+// Exact midpoint two-view triangulation with cheirality, parallax, and reprojection validation
+static bool triangulateVerifiedWorldPoint(const math::SE3d& T_w0, const math::SE3d& T_w1,
+                                          double u0, double v0, double u1, double v1,
+                                          double fx, double fy, double cx, double cy,
+                                          double min_parallax_deg, double max_reproj_px,
+                                          double min_z_m, double max_z_m,
+                                          math::Vec3d& out_pw) {
+    const math::Vec3d r0_b(1.0, -(u0 - cx) / fx, -(v0 - cy) / fy);
+    const math::Vec3d r1_b(1.0, -(u1 - cx) / fx, -(v1 - cy) / fy);
+    const math::Vec3d r0 = (T_w0.so3 * r0_b).normalized();
+    const math::Vec3d r1 = (T_w1.so3 * r1_b).normalized();
+    const double cos_p = std::clamp(r0.dot(r1), -1.0, 1.0);
+    const double parallax_deg = std::acos(cos_p) * math::kRadToDeg;
+    if (parallax_deg < min_parallax_deg) return false;
+
+    const math::Vec3d w0 = T_w0.t - T_w1.t;
+    const double b = r0.dot(r1);
+    const double denom = 1.0 - b * b;
+    if (denom < 1e-6) return false;
+    const double d0 = r0.dot(w0);
+    const double d1 = r1.dot(w0);
+    const double s0 = (b * d1 - d0) / denom;
+    const double s1 = (d1 - b * d0) / denom;
+    if (s0 <= min_z_m || s1 <= min_z_m || s0 > max_z_m || s1 > max_z_m) return false;
+
+    const math::Vec3d p0 = T_w0.t + r0 * s0;
+    const math::Vec3d p1 = T_w1.t + r1 * s1;
+    const math::Vec3d pw = (p0 + p1) * 0.5;
+
+    const math::Vec3d pb0 = T_w0.inverse().transform(pw);
+    const math::Vec3d pb1 = T_w1.inverse().transform(pw);
+    if (pb0.x < min_z_m || pb1.x < min_z_m || pb0.x > max_z_m || pb1.x > max_z_m) return false;
+
+    double pu0 = 0.0, pv0 = 0.0, pu1 = 0.0, pv1 = 0.0;
+    if (!projectFluPoint(pb0, fx, fy, cx, cy, pu0, pv0) ||
+        !projectFluPoint(pb1, fx, fy, cx, cy, pu1, pv1)) {
+        return false;
+    }
+    if (std::hypot(pu0 - u0, pv0 - v0) > max_reproj_px ||
+        std::hypot(pu1 - u1, pv1 - v1) > max_reproj_px) {
+        return false;
+    }
+    out_pw = pw;
+    return true;
+}
+
+// Clean-room 6x6 linear solver (partial-pivoting Gaussian elimination, zero third-party deps)
+static bool solveLinear6x6(const double A_in[6][6], const double b_in[6], double x_out[6]) {
+    double M[6][7]{};
+    for (int r = 0; r < 6; ++r) {
+        for (int c = 0; c < 6; ++c) M[r][c] = A_in[r][c];
+        M[r][6] = b_in[r];
+    }
+    for (int col = 0; col < 6; ++col) {
+        int piv = col;
+        double max_abs = std::abs(M[col][col]);
+        for (int r = col + 1; r < 6; ++r) {
+            double v = std::abs(M[r][col]);
+            if (v > max_abs) { max_abs = v; piv = r; }
+        }
+        if (max_abs < 1e-12 || !std::isfinite(max_abs)) return false;
+        if (piv != col) {
+            for (int c = col; c < 7; ++c) std::swap(M[col][c], M[piv][c]);
+        }
+        const double inv_diag = 1.0 / M[col][col];
+        for (int r = col + 1; r < 6; ++r) {
+            const double factor = M[r][col] * inv_diag;
+            for (int c = col + 1; c < 7; ++c) M[r][c] -= factor * M[col][c];
+        }
+    }
+    for (int r = 5; r >= 0; --r) {
+        double sum = M[r][6];
+        for (int c = r + 1; c < 6; ++c) sum -= M[r][c] * x_out[c];
+        x_out[r] = sum / M[r][r];
+        if (!std::isfinite(x_out[r])) return false;
+    }
+    return true;
+}
+
+// Clean-room Jacobi eigensolver for a 3x3 symmetric PSD matrix -> returns unit eigenvector of smallest eigenvalue
+static math::Vec3d smallestEigenvectorSym3x3(const double M_in[3][3]) {
+    double A[3][3]{};
+    double V[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            A[r][c] = M_in[r][c];
+
+    for (int sweep = 0; sweep < 18; ++sweep) {
+        for (int p = 0; p < 3; ++p) {
+            for (int q = p + 1; q < 3; ++q) {
+                const double apq = A[p][q];
+                if (std::abs(apq) < 1e-14) continue;
+                const double tau = (A[q][q] - A[p][p]) / (2.0 * apq);
+                const double t = (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                                              : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+                const double c = 1.0 / std::sqrt(1.0 + t * t);
+                const double s = t * c;
+                const double app = A[p][p] - t * apq;
+                const double aqq = A[q][q] + t * apq;
+                A[p][p] = app;
+                A[q][q] = aqq;
+                A[p][q] = A[q][p] = 0.0;
+                for (int k = 0; k < 3; ++k) {
+                    if (k != p && k != q) {
+                        const double akp = A[k][p], akq = A[k][q];
+                        A[k][p] = A[p][k] = c * akp - s * akq;
+                        A[k][q] = A[q][k] = s * akp + c * akq;
+                    }
+                    const double vkp = V[k][p], vkq = V[k][q];
+                    V[k][p] = c * vkp - s * vkq;
+                    V[k][q] = s * vkp + c * vkq;
+                }
+            }
+        }
+    }
+    int best = 0;
+    if (A[1][1] < A[best][best]) best = 1;
+    if (A[2][2] < A[best][best]) best = 2;
+    return math::Vec3d(V[0][best], V[1][best], V[2][best]).normalized();
+}
+
+struct PnpObservation {
+    size_t lm_idx{0};
+    math::Vec3d p_world{0.0, 0.0, 0.0};
+    double u_obs{0.0};
+    double v_obs{0.0};
+};
+
+// Clean-room 6-DOF Analytical Lie-Algebra se(3) Huber-IRLS PnP Pose Optimizer (zero third-party deps)
+// When use_rot_prior==true (IMU gyro available), adds a tightly-coupled SO(3) rotation prior to eliminate
+// flat-wall rotation/translation ambiguity during indoor scanning!
+static bool solvePnpSe3Huber(const std::vector<PnpObservation>& obs,
+                             double fx, double fy, double cx, double cy,
+                             math::SE3d& io_T_wb,
+                             bool use_rot_prior,
+                             std::vector<bool>& out_inliers,
+                             size_t& out_inlier_count,
+                             double& out_mean_err_px) {
+    out_inliers.assign(obs.size(), false);
+    out_inlier_count = 0;
+    out_mean_err_px = 1e9;
+    if (obs.size() < 8) return false;
+
+    math::SE3d T_bw = io_T_wb.inverse();
+    const math::SO3d R_bw_prior = T_bw.so3;
+    const double w_rot_prior = use_rot_prior
+        ? std::max(5.0e4, 0.35 * fx * fx * static_cast<double>(obs.size()))
+        : 0.0;
+    const double huber_delta = 3.0;
+    const double inlier_thresh_px = 4.0;
+
+    auto runIterations = [&](int max_iters, bool inliers_only) {
+        double lambda = 1e-3;
+        for (int iter = 0; iter < max_iters; ++iter) {
+            double H[6][6]{};
+            double g[6]{};
+            size_t valid_cnt = 0;
+            double total_cost = 0.0;
+
+            for (size_t i = 0; i < obs.size(); ++i) {
+                if (inliers_only && !out_inliers[i]) continue;
+                const math::Vec3d pb = T_bw.transform(obs[i].p_world);
+                if (pb.x <= 0.15) continue;
+                const double inv_x = 1.0 / pb.x;
+                const double inv_x2 = inv_x * inv_x;
+                const double u_pred = cx - fx * pb.y * inv_x;
+                const double v_pred = cy - fy * pb.z * inv_x;
+                const double ru = u_pred - obs[i].u_obs;
+                const double rv = v_pred - obs[i].v_obs;
+                const double e = std::hypot(ru, rv);
+                if (e > 80.0) continue;
+
+                const double w = (e <= huber_delta) ? 1.0 : (huber_delta / e);
+                total_cost += w * (ru * ru + rv * rv);
+                valid_cnt++;
+
+                const double du_dx = fx * pb.y * inv_x2;
+                const double du_dy = -fx * inv_x;
+                const double dv_dx = fy * pb.z * inv_x2;
+                const double dv_dz = -fy * inv_x;
+
+                const double Ju[6] = {
+                    du_dx, du_dy, 0.0,
+                    du_dy * (-pb.z),
+                    du_dx * (pb.z),
+                    du_dx * (-pb.y) + du_dy * (pb.x)
+                };
+                const double Jv[6] = {
+                    dv_dx, 0.0, dv_dz,
+                    dv_dz * (pb.y),
+                    dv_dx * (pb.z) + dv_dz * (-pb.x),
+                    dv_dx * (-pb.y)
+                };
+                for (int r = 0; r < 6; ++r) {
+                    g[r] -= w * (Ju[r] * ru + Jv[r] * rv);
+                    for (int c = r; c < 6; ++c) {
+                        H[r][c] += w * (Ju[r] * Ju[c] + Jv[r] * Jv[c]);
+                    }
+                }
+            }
+            if (valid_cnt < 8) return false;
+            if (w_rot_prior > 0.0) {
+                const math::Vec3d e_rot = (T_bw.so3 * R_bw_prior.inverse()).log();
+                total_cost += w_rot_prior * e_rot.squaredNorm();
+                H[3][3] += w_rot_prior;
+                H[4][4] += w_rot_prior;
+                H[5][5] += w_rot_prior;
+                g[3] -= w_rot_prior * e_rot.x;
+                g[4] -= w_rot_prior * e_rot.y;
+                g[5] -= w_rot_prior * e_rot.z;
+            }
+            for (int r = 0; r < 6; ++r) {
+                for (int c = 0; c < r; ++c) H[r][c] = H[c][r];
+                H[r][r] += lambda * std::max(1.0, H[r][r]) + 1e-6;
+            }
+            double dx[6]{};
+            if (!solveLinear6x6(H, g, dx)) {
+                lambda *= 10.0;
+                continue;
+            }
+            const math::Vec3d drho(dx[0], dx[1], dx[2]);
+            const math::Vec3d dphi(dx[3], dx[4], dx[5]);
+            if (drho.norm() > 1.5 || dphi.norm() > 0.6) {
+                lambda *= 10.0;
+                continue;
+            }
+            const math::SE3d T_cand = math::SE3d(math::SO3d::exp(dphi), drho) * T_bw;
+            double cand_cost = 0.0;
+            for (size_t i = 0; i < obs.size(); ++i) {
+                if (inliers_only && !out_inliers[i]) continue;
+                const math::Vec3d pb = T_cand.transform(obs[i].p_world);
+                if (pb.x <= 0.15) { cand_cost += 6400.0; continue; }
+                const double ru = (cx - fx * pb.y / pb.x) - obs[i].u_obs;
+                const double rv = (cy - fy * pb.z / pb.x) - obs[i].v_obs;
+                const double e = std::hypot(ru, rv);
+                const double w = (e <= huber_delta) ? 1.0 : (huber_delta / e);
+                cand_cost += w * (ru * ru + rv * rv);
+            }
+            if (w_rot_prior > 0.0) {
+                const math::Vec3d e_rot_c = (T_cand.so3 * R_bw_prior.inverse()).log();
+                cand_cost += w_rot_prior * e_rot_c.squaredNorm();
+            }
+            if (cand_cost <= total_cost + 1e-6) {
+                T_bw = T_cand;
+                lambda = std::max(1e-5, lambda * 0.3);
+                if (drho.norm() < 1e-4 && dphi.norm() < 1e-4) break;
+            } else {
+                lambda = std::min(1e4, lambda * 5.0);
+            }
+        }
+        return true;
+    };
+
+    if (!runIterations(10, false)) return false;
+
+    // Classify strict inliers and run a clean inlier-only refit
+    size_t inl = 0;
+    for (size_t i = 0; i < obs.size(); ++i) {
+        const math::Vec3d pb = T_bw.transform(obs[i].p_world);
+        double pu = 0.0, pv = 0.0;
+        if (projectFluPoint(pb, fx, fy, cx, cy, pu, pv) &&
+            std::hypot(pu - obs[i].u_obs, pv - obs[i].v_obs) <= inlier_thresh_px) {
+            out_inliers[i] = true;
+            inl++;
+        }
+    }
+    if (inl < 8) return false;
+    runIterations(6, true);
+
+    double err_sum = 0.0;
+    out_inlier_count = 0;
+    for (size_t i = 0; i < obs.size(); ++i) {
+        const math::Vec3d pb = T_bw.transform(obs[i].p_world);
+        double pu = 0.0, pv = 0.0;
+        if (projectFluPoint(pb, fx, fy, cx, cy, pu, pv)) {
+            const double e = std::hypot(pu - obs[i].u_obs, pv - obs[i].v_obs);
+            out_inliers[i] = (e <= inlier_thresh_px);
+            if (out_inliers[i]) {
+                err_sum += e;
+                out_inlier_count++;
+            }
+        } else {
+            out_inliers[i] = false;
+        }
+    }
+    if (out_inlier_count < 8) return false;
+    out_mean_err_px = err_sum / static_cast<double>(out_inlier_count);
+    io_T_wb = T_bw.inverse();
+    return true;
+}
+
 }  // namespace
 
 SensorAgnosticSlamEngine::SensorAgnosticSlamEngine(const AvSlamConfig& config)
@@ -326,11 +646,19 @@ void SensorAgnosticSlamEngine::reset() {
     has_mono_anchor_kf_ = false;
     mono_anchor_kf_rgb_ = core::RgbFrame{};
     mono_anchor_kf_pose_ = math::SE3d::Identity();
+    mono_map_initialized_ = false;
+    mono_imu_gravity_aligned_ = false;
+    mono_next_landmark_id_ = 1;
+    mono_landmarks_.clear();
+    mono_keyframes_.clear();
+    mono_vel_world_ = {0.0, 0.0, 0.0};
     mono_state_ = core::SlamState{};
     last_mono_kf_pose_ = math::SE3d::Identity();
     has_mono_kf_ = false;
     mono_trajectory_.clear();
     using_mono_fallback_ = false;
+    has_prev_ext_vio_ = false;
+    prev_ext_vio_pose_ = math::SE3d::Identity();
     has_prev_depth_rgb_ = false;
     prev_depth_rgb_ = core::RgbFrame{};
     last_depth_rgb_ts_ = 0.0;
@@ -392,6 +720,8 @@ void SensorAgnosticSlamEngine::fuseGnssRtkMeasurement(const sensors::GnssRtkMeas
 
 bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
                                                       const std::vector<core::ImuMeasurement>& imus,
+                                                      const ExternalPosePrior& vio_prior,
+                                                      const std::vector<core::LidarPointXYZIRT>& aux_sparse_body,
                                                       core::LidarFrame& out_body_frame,
                                                       core::LidarFrame& out_world_frame,
                                                       EstimatorMetrics& out_metrics) {
@@ -402,221 +732,472 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
 
     const int w = rgb.intrinsics.width;
     const int h = rgb.intrinsics.height;
-    const double fx = std::max(150.0, rgb.intrinsics.fx);
-    const double fy = std::max(150.0, rgb.intrinsics.fy);
+    const double fx = std::max(50.0, rgb.intrinsics.fx);
+    const double fy = std::max(50.0, rgb.intrinsics.fy);
     const double cx = (rgb.intrinsics.cx > 1.0) ? rgb.intrinsics.cx : (w * 0.5);
     const double cy = (rgb.intrinsics.cy > 1.0) ? rgb.intrinsics.cy : (h * 0.5);
+    const double dt_frame = (mono_state_.timestamp_sec > 0.0)
+        ? std::clamp(rgb.timestamp_sec - mono_state_.timestamp_sec, 0.005, 0.25)
+        : 0.033;
 
-    // 1. Integrate IMU angular velocity when an IMU (e.g. Surface/Host IMU or 336L IMU) is paired
-    math::Vec3d d_rot_body{0.0, 0.0, 0.0};
-    if (!imus.empty()) {
-        double prev_t = (mono_state_.timestamp_sec > 0.0) ? mono_state_.timestamp_sec : imus.front().timestamp_sec;
-        for (const auto& m : imus) {
-            double dt = std::clamp(m.timestamp_sec - prev_t, 0.0, 0.05);
-            prev_t = m.timestamp_sec;
-            if (dt > 1e-6) {
-                d_rot_body = d_rot_body + m.gyro_rads * dt;
+    // Helper: sample RGB color at pixel (u, v)
+    auto sampleColor = [&](double u, double v, uint8_t& r, uint8_t& g, uint8_t& b) {
+        const int ix = std::clamp(static_cast<int>(std::round(u)), 0, std::max(0, w - 1));
+        const int iy = std::clamp(static_cast<int>(std::round(v)), 0, std::max(0, h - 1));
+        const size_t pix = static_cast<size_t>(iy * w + ix);
+        if (rgb.rgb_bytes.size() >= static_cast<size_t>(w * h * 3)) {
+            r = rgb.rgb_bytes[pix * 3 + 0];
+            g = rgb.rgb_bytes[pix * 3 + 1];
+            b = rgb.rgb_bytes[pix * 3 + 2];
+        } else if (pix < rgb.gray_bytes.size()) {
+            r = g = b = rgb.gray_bytes[pix];
+        } else {
+            r = g = b = 180;
+        }
+    };
+
+    // Helper: emit a verified 3D world point into both body & world output frames
+    auto emitWorldPoint = [&](const math::Vec3d& pw, uint8_t r, uint8_t g, uint8_t b, float intensity) {
+        const math::Vec3d pb = mono_state_.T_world_body.inverse().transform(pw);
+        if (!std::isfinite(pb.x) || !std::isfinite(pb.y) || !std::isfinite(pb.z)) return;
+        const float rng = static_cast<float>(pb.norm());
+        if (rng < 0.20f || rng > 12.0f) return;
+        core::LidarPointXYZIRT p;
+        p.x = pb.x; p.y = pb.y; p.z = pb.z;
+        p.range_m = rng;
+        p.timestamp_sec = rgb.timestamp_sec;
+        p.intensity = intensity;
+        p.r = r; p.g = g; p.b = b;
+        p.colorized = true;
+        const float d_score = std::clamp(1.0f - (rng - 0.3f) / 6.0f, 0.1f, 1.0f);
+        p.status_flags = static_cast<uint8_t>(static_cast<uint8_t>(std::clamp(d_score * 50.0f, 4.0f, 55.0f)) << 2);
+        out_body_frame.points.push_back(p);
+        p.x = pw.x; p.y = pw.y; p.z = pw.z;
+        out_world_frame.points.push_back(p);
+    };
+
+    // Helper: pick best-parallax keyframe from rolling bank for multi-view triangulation
+    auto findBestParallaxKeyframe = [&](double min_base_m, double max_base_m) -> const MonoKeyframe* {
+        const MonoKeyframe* best = nullptr;
+        double best_score = -1.0;
+        for (const auto& kf : mono_keyframes_) {
+            const double base = (mono_state_.T_world_body.t - kf.T_world_body.t).norm();
+            if (base < min_base_m || base > max_base_m) continue;
+            const double rot_deg = (kf.T_world_body.so3.inverse() * mono_state_.T_world_body.so3).log().norm() * math::kRadToDeg;
+            if (rot_deg > 42.0) continue;
+            // Ideal baseline around 0.25..0.60m with low relative rotation
+            const double sc = base / (1.0 + std::abs(base - 0.35) * 2.0 + rot_deg * 0.05);
+            if (sc > best_score) { best_score = sc; best = &kf; }
+        }
+        return best;
+    };
+
+    // Helper: triangulate new landmarks & verified 3D edge points against a parallax keyframe
+    auto triangulateAgainstKeyframe = [&](const MonoKeyframe& kf, bool also_add_landmarks) {
+        const math::SO3d R_10_kf = mono_state_.T_world_body.so3.inverse() * kf.T_world_body.so3;
+        auto tracks = trackSparseFeaturesLK(kf.rgb, rgb, &R_10_kf);
+        for (const auto& tr : tracks) {
+            math::Vec3d pw;
+            if (!triangulateVerifiedWorldPoint(
+                    kf.T_world_body, mono_state_.T_world_body,
+                    tr.u0, tr.v0, tr.u1, tr.v1,
+                    fx, fy, cx, cy,
+                    1.6, 2.0, 0.35, 9.0, pw)) {
+                continue;
+            }
+            uint8_t r = 200, g = 200, b = 200;
+            sampleColor(tr.u1, tr.v1, r, g, b);
+            emitWorldPoint(pw, r, g, b, 200.0f);
+
+            if (also_add_landmarks && mono_landmarks_.size() < 400) {
+                bool near_existing = false;
+                for (const auto& lm : mono_landmarks_) {
+                    if (lm.active && std::hypot(lm.last_u - tr.u1, lm.last_v - tr.v1) < 10.0) {
+                        near_existing = true;
+                        break;
+                    }
+                }
+                if (!near_existing) {
+                    MonoLandmark lm;
+                    lm.id = mono_next_landmark_id_++;
+                    lm.pos_world = pw;
+                    lm.r = r; lm.g = g; lm.b = b;
+                    lm.obs_count = 2;
+                    lm.missed_count = 0;
+                    lm.last_u = tr.u1;
+                    lm.last_v = tr.v1;
+                    lm.active = true;
+                    mono_landmarks_.push_back(lm);
+                }
             }
         }
-        mono_state_.T_world_body.so3 = mono_state_.T_world_body.so3 * math::SO3d::exp(d_rot_body);
-    }
+    };
 
-    // 2. Sparse Lucas-Kanade feature tracking + MAD outlier rejection + parallax 3D triangulation
-    if (has_prev_mono_frame_) {
-        auto inliers = trackSparseFeaturesLK(prev_mono_frame_, rgb);
-        if (inliers.size() >= 8) {
-            double sum_du = 0.0, sum_dv = 0.0;
-            for (const auto& f : inliers) {
-                sum_du += f.du;
-                sum_dv += f.dv;
-            }
-            const double mean_du = sum_du / static_cast<double>(inliers.size());
-            const double mean_dv = sum_dv / static_cast<double>(inliers.size());
-
-            // In FLU body frame: +X forward, +Y left, +Z up.
-            // Camera optical: +z_cam = +X_body, +x_cam = -Y_body, +y_cam = -Z_body.
-            // Yaw left (+Z_body) shifts pixels RIGHT (+du). Pitch down (+Y_body) shifts pixels UP (-dv).
-            double dyaw = 0.0;
-            double dpitch = 0.0;
-            if (imus.empty()) {
-                dyaw = std::clamp(mean_du / fx, -0.08, 0.08);
-                dpitch = std::clamp(-mean_dv / fy, -0.08, 0.08);
-                // Damp tiny noise when stationary (ZUPT for monocular)
-                if (std::hypot(mean_du, mean_dv) < 0.35) {
-                    dyaw = 0.0;
-                    dpitch = 0.0;
-                }
-                mono_state_.T_world_body.so3 = mono_state_.T_world_body.so3 *
-                    math::SO3d::exp(math::Vec3d(0.0, dpitch, dyaw));
-            } else {
-                dyaw = d_rot_body.z;
-                dpitch = d_rot_body.y;
-            }
-
-            // Compute residual translational flow after compensating pure rotation
-            double sum_res_u = 0.0, sum_res_v = 0.0, sum_div = 0.0;
-            size_t div_cnt = 0;
-            for (const auto& f : inliers) {
-                const double rot_u = dyaw * fx;
-                const double rot_v = -dpitch * fy;
-                const double ru = f.du - rot_u;
-                const double rv = f.dv - rot_v;
-                sum_res_u += ru;
-                sum_res_v += rv;
-                const double rx = (f.u0 - cx) / fx;
-                const double ry = (f.v0 - cy) / fy;
-                const double r2 = rx * rx + ry * ry;
-                if (r2 > 0.02) {
-                    sum_div += (rx * (ru / fx) + ry * (rv / fy)) / r2;
-                    div_cnt++;
+    // =========================================================================
+    // PATH A: VIO-Guided Non-LiDAR Multi-View Reconstruction (e.g. iPad Air 4!)
+    // Uses exact metric relative motion delta from external VIO sensor hub +
+    // our proprietary multi-view triangulation + auxiliary sparse features/planes.
+    // =========================================================================
+    if (vio_prior.valid) {
+        if (!has_prev_ext_vio_) {
+            mono_state_.T_world_body = vio_prior.T_world_body;
+            prev_ext_vio_pose_ = vio_prior.T_world_body;
+            has_prev_ext_vio_ = true;
+        } else {
+            const math::SE3d dT = prev_ext_vio_pose_.inverse() * vio_prior.T_world_body;
+            const double step_m = dT.t.norm();
+            const double step_deg = dT.so3.log().norm() * math::kRadToDeg;
+            if (std::isfinite(step_m) && step_m < 0.75 && step_deg < 35.0) {
+                mono_state_.T_world_body = mono_state_.T_world_body * dT;
+                if (dt_frame > 1e-4) {
+                    mono_vel_world_ = (mono_state_.T_world_body.so3 * dT.t) * (1.0 / dt_frame);
                 }
             }
-            const double res_u = sum_res_u / static_cast<double>(inliers.size());
-            const double res_v = sum_res_v / static_cast<double>(inliers.size());
-            const double radial_div = (div_cnt > 0) ? (sum_div / static_cast<double>(div_cnt)) : 0.0;
+            prev_ext_vio_pose_ = vio_prior.T_world_body;
+        }
 
-            // Gentle bounded translation update (only when motion exceeds stationary deadband)
-            math::Vec3d dt_body{0.0, 0.0, 0.0};
-            if (std::abs(radial_div) > 0.002 || std::hypot(res_u, res_v) > 0.8) {
-                constexpr double kNominalSceneScaleM = 2.0;
-                dt_body.x = std::clamp(radial_div * kNominalSceneScaleM, -0.06, 0.06);
-                dt_body.y = std::clamp((res_u / fx) * kNominalSceneScaleM, -0.05, 0.05);
-                dt_body.z = std::clamp((res_v / fy) * kNominalSceneScaleM, -0.03, 0.03);
-                mono_state_.T_world_body.t = mono_state_.T_world_body.t +
-                    (mono_state_.T_world_body.so3 * dt_body);
+        // 1. Fuse platform sparse 3D features & detected architectural surface points (e.g. ARKit features + planes)
+        if (!aux_sparse_body.empty()) {
+            out_body_frame.points.reserve(out_body_frame.points.size() + aux_sparse_body.size());
+            out_world_frame.points.reserve(out_world_frame.points.size() + aux_sparse_body.size());
+            for (const auto& sp : aux_sparse_body) {
+                if (!std::isfinite(sp.x) || !std::isfinite(sp.y) || !std::isfinite(sp.z)) continue;
+                core::LidarPointXYZIRT pb = sp;
+                pb.timestamp_sec = rgb.timestamp_sec;
+                if (!pb.colorized) {
+                    double pu = 0.0, pv = 0.0;
+                    if (projectFluPoint(math::Vec3d(pb.x, pb.y, pb.z), fx, fy, cx, cy, pu, pv) &&
+                        pu >= 1.0 && pv >= 1.0 && pu < w - 1.0 && pv < h - 1.0) {
+                        sampleColor(pu, pv, pb.r, pb.g, pb.b);
+                        pb.colorized = true;
+                    }
+                }
+                out_body_frame.points.push_back(pb);
+                const math::Vec3d pw = mono_state_.T_world_body.transform(math::Vec3d(pb.x, pb.y, pb.z));
+                core::LidarPointXYZIRT wpt = pb;
+                wpt.x = pw.x; wpt.y = pw.y; wpt.z = pw.z;
+                out_world_frame.points.push_back(wpt);
             }
+        }
 
-            const double baseline = dt_body.norm();
+        // 2. Proprietary Multi-View Triangulation against best-parallax keyframe in rolling bank
+        if (const MonoKeyframe* best_kf = findBestParallaxKeyframe(0.08, 1.50)) {
+            triangulateAgainstKeyframe(*best_kf, false);
+        }
 
-            // Keyframe-baseline two-view triangulation: track against anchor keyframe when baseline >= 0.06m
-            // so we obtain true per-feature 3D depth variation instead of projecting onto a flat billboard plane!
-            struct DepthAnchor { double u, v, inv_z; };
-            std::vector<DepthAnchor> depth_anchors;
-            double scene_depth_m = 2.2;
+        // 3. Maintain rolling 8-keyframe parallax bank
+        bool need_kf = mono_keyframes_.empty();
+        if (!need_kf) {
+            const auto& last_kf = mono_keyframes_.back();
+            const double d_tr = (mono_state_.T_world_body.t - last_kf.T_world_body.t).norm();
+            const double d_rot = (last_kf.T_world_body.so3.inverse() * mono_state_.T_world_body.so3).log().norm() * math::kRadToDeg;
+            if (d_tr >= 0.12 || d_rot >= 10.0) need_kf = true;
+        }
+        if (need_kf) {
+            mono_keyframes_.push_back({rgb, mono_state_.T_world_body, rgb.timestamp_sec});
+            if (mono_keyframes_.size() > 8) mono_keyframes_.erase(mono_keyframes_.begin());
+        }
 
+        out_metrics.visual_update_applied = true;
+        agnostic_status_.mode_summary = "VIO + Multi-View AV-SLAM";
+    } else {
+        // =========================================================================
+        // PATH B: 100% Clean-Room Standalone Monocular Landmark-Map VIO / PnP SLAM
+        // (Windows/Linux webcam, VITURE RGB-only, 336L RGB-only, iOS without ARKit)
+        // =========================================================================
+        math::Vec3d d_rot_body{0.0, 0.0, 0.0};
+        if (!imus.empty()) {
+            // Level roll/pitch against gravity on first IMU packet so monocular maps stay upright!
+            if (!mono_imu_gravity_aligned_) {
+                math::Vec3d mean_acc{0.0, 0.0, 0.0};
+                for (const auto& m : imus) mean_acc += m.accel_mps2;
+                mean_acc *= (1.0 / static_cast<double>(imus.size()));
+                if (mean_acc.norm() > 5.0 && mean_acc.norm() < 15.0) {
+                    mono_state_.T_world_body.so3 =
+                        rotationBetweenUnitVectors(mean_acc.normalized(), math::Vec3d(0.0, 0.0, 1.0));
+                    mono_imu_gravity_aligned_ = true;
+                }
+            }
+            double prev_t = has_prev_mono_frame_ ? mono_state_.timestamp_sec : imus.front().timestamp_sec;
+            for (const auto& m : imus) {
+                double dt = std::clamp(m.timestamp_sec - prev_t, 0.0, 0.05);
+                prev_t = m.timestamp_sec;
+                if (dt > 1e-6) d_rot_body = d_rot_body + m.gyro_rads * dt;
+            }
+        }
+
+        if (!mono_map_initialized_) {
+            // Bootstrap phase: hold Anchor KF 0 until real translational parallax >= 8 px
+            // (Pure-Rotation Guard: never sprays bogus points while sitting still or spinning in place!)
             if (!has_mono_anchor_kf_) {
                 mono_anchor_kf_rgb_ = rgb;
                 mono_anchor_kf_pose_ = mono_state_.T_world_body;
                 has_mono_anchor_kf_ = true;
             } else {
-                const double kf_base_m = (mono_state_.T_world_body.t - mono_anchor_kf_pose_.t).norm();
-                const double kf_rot_d =
-                    (mono_anchor_kf_pose_.so3.inverse() * mono_state_.T_world_body.so3).log().norm() * math::kRadToDeg;
-                if (kf_base_m >= 0.06) {
-                    auto kf_tracks = trackSparseFeaturesLK(mono_anchor_kf_rgb_, rgb);
-                    const math::Vec3d c0_w = mono_anchor_kf_pose_.t;
-                    const math::Vec3d c1_w = mono_state_.T_world_body.t;
-                    std::vector<double> tri_depths;
-                    for (const auto& f : kf_tracks) {
-                        const math::Vec3d ray0_b(1.0, -(f.u0 - cx) / fx, -(f.v0 - cy) / fy);
-                        const math::Vec3d ray1_b(1.0, -(f.u1 - cx) / fx, -(f.v1 - cy) / fy);
-                        const math::Vec3d ray0_w = mono_anchor_kf_pose_.so3 * ray0_b;
-                        const math::Vec3d ray1_w = mono_state_.T_world_body.so3 * ray1_b;
-                        double d1 = 0.0, pdeg = 0.0;
-                        if (triangulateTwoViewDepth(ray0_w, ray1_w, c0_w, c1_w, d1, pdeg)) {
-                            const double z_cam = std::clamp(d1 / ray1_b.norm(), 0.45, 7.0);
-                            depth_anchors.push_back({f.u1, f.v1, 1.0 / z_cam});
-                            tri_depths.push_back(z_cam);
+                // Track rotation smoothly while waiting for parallax
+                if (!imus.empty()) {
+                    mono_state_.T_world_body.so3 = mono_state_.T_world_body.so3 * math::SO3d::exp(d_rot_body);
+                } else if (has_prev_mono_frame_) {
+                    auto f2f = trackSparseFeaturesLK(prev_mono_frame_, rgb);
+                    if (f2f.size() >= 8) {
+                        double sdu = 0.0, sdv = 0.0;
+                        for (const auto& f : f2f) { sdu += f.du; sdv += f.dv; }
+                        const double mdu = sdu / static_cast<double>(f2f.size());
+                        const double mdv = sdv / static_cast<double>(f2f.size());
+                        if (std::hypot(mdu, mdv) >= 0.4) {
+                            const double dyaw = std::clamp(mdu / fx, -0.10, 0.10);
+                            const double dpitch = std::clamp(-mdv / fy, -0.10, 0.10);
+                            mono_state_.T_world_body.so3 =
+                                mono_state_.T_world_body.so3 * math::SO3d::exp(math::Vec3d(0.0, dpitch, dyaw));
                         }
                     }
-                    if (!tri_depths.empty()) {
-                        size_t mid = tri_depths.size() / 2;
-                        std::nth_element(tri_depths.begin(), tri_depths.begin() + mid, tri_depths.end());
-                        scene_depth_m = tri_depths[mid];
+                }
+
+                // Check rotation-compensated parallax against Anchor KF 0 (rotation-seeded LK!)
+                const math::SO3d R_10 = mono_state_.T_world_body.so3.inverse() * mono_anchor_kf_pose_.so3;
+                auto anchor_tracks = trackSparseFeaturesLK(mono_anchor_kf_rgb_, rgb, &R_10);
+                if (anchor_tracks.size() >= 14) {
+                    std::vector<double> par_px;
+                    par_px.reserve(anchor_tracks.size());
+                    double M[3][3]{};
+                    for (const auto& tr : anchor_tracks) {
+                        const math::Vec3d r0_b = math::Vec3d(1.0, -(tr.u0 - cx) / fx, -(tr.v0 - cy) / fy).normalized();
+                        const math::Vec3d r1_b = math::Vec3d(1.0, -(tr.u1 - cx) / fx, -(tr.v1 - cy) / fy).normalized();
+                        const math::Vec3d r0_in_1 = R_10 * r0_b;
+                        double u0_rot = 0.0, v0_rot = 0.0;
+                        if (projectFluPoint(r0_in_1, fx, fy, cx, cy, u0_rot, v0_rot)) {
+                            par_px.push_back(std::hypot(tr.u1 - u0_rot, tr.v1 - v0_rot));
+                        }
+                        const math::Vec3d n = r0_in_1.cross(r1_b);
+                        const double nm = n.norm();
+                        if (nm > 1e-5) {
+                            const double w_e = 1.0 / (1.0 + nm * 20.0);
+                            M[0][0] += w_e * n.x * n.x; M[0][1] += w_e * n.x * n.y; M[0][2] += w_e * n.x * n.z;
+                            M[1][1] += w_e * n.y * n.y; M[1][2] += w_e * n.y * n.z; M[2][2] += w_e * n.z * n.z;
+                        }
                     }
-                    if (kf_base_m >= 0.30 || kf_rot_d >= 18.0 || kf_tracks.size() < 12) {
-                        mono_anchor_kf_rgb_ = rgb;
-                        mono_anchor_kf_pose_ = mono_state_.T_world_body;
+                    M[1][0] = M[0][1]; M[2][0] = M[0][2]; M[2][1] = M[1][2];
+
+                    if (par_px.size() >= 12) {
+                        size_t mid = par_px.size() / 2;
+                        std::nth_element(par_px.begin(), par_px.begin() + mid, par_px.end());
+                        const double med_par_px = par_px[mid];
+                        const double min_boot_par = std::max(7.5, static_cast<double>(w) * 0.025);
+
+                        if (med_par_px >= min_boot_par) {
+                            const math::Vec3d t_hat_1 = smallestEigenvectorSym3x3(M);
+                            // Disambiguate ±t_hat via cheirality + reprojection count
+                            std::vector<MonoLandmark> best_lms;
+                            math::SE3d best_T1 = mono_state_.T_world_body;
+                            for (double sign : {1.0, -1.0}) {
+                                const math::Vec3d t_w = mono_anchor_kf_pose_.t +
+                                    (mono_state_.T_world_body.so3 * (t_hat_1 * (sign * 0.25)));
+                                const math::SE3d T1_cand(mono_state_.T_world_body.so3, t_w);
+                                std::vector<MonoLandmark> cand_lms;
+                                for (const auto& tr : anchor_tracks) {
+                                    math::Vec3d pw;
+                                    if (triangulateVerifiedWorldPoint(
+                                            mono_anchor_kf_pose_, T1_cand,
+                                            tr.u0, tr.v0, tr.u1, tr.v1,
+                                            fx, fy, cx, cy, 2.0, 2.5, 0.20, 20.0, pw)) {
+                                        MonoLandmark lm;
+                                        lm.id = mono_next_landmark_id_++;
+                                        lm.pos_world = pw;
+                                        sampleColor(tr.u1, tr.v1, lm.r, lm.g, lm.b);
+                                        lm.obs_count = 2;
+                                        lm.last_u = tr.u1;
+                                        lm.last_v = tr.v1;
+                                        lm.active = true;
+                                        cand_lms.push_back(lm);
+                                    }
+                                }
+                                if (cand_lms.size() > best_lms.size()) {
+                                    best_lms = std::move(cand_lms);
+                                    best_T1 = T1_cand;
+                                }
+                            }
+
+                            if (best_lms.size() >= 10) {
+                                // Normalize monocular scale so median landmark depth = 2.2 m
+                                std::vector<double> depths;
+                                depths.reserve(best_lms.size());
+                                for (const auto& lm : best_lms) {
+                                    depths.push_back((lm.pos_world - mono_anchor_kf_pose_.t).norm());
+                                }
+                                size_t dm = depths.size() / 2;
+                                std::nth_element(depths.begin(), depths.begin() + dm, depths.end());
+                                const double scale = 2.2 / std::max(0.25, depths[dm]);
+                                best_T1.t = mono_anchor_kf_pose_.t + (best_T1.t - mono_anchor_kf_pose_.t) * scale;
+                                for (auto& lm : best_lms) {
+                                    lm.pos_world = mono_anchor_kf_pose_.t + (lm.pos_world - mono_anchor_kf_pose_.t) * scale;
+                                    emitWorldPoint(lm.pos_world, lm.r, lm.g, lm.b, 210.0f);
+                                }
+                                mono_state_.T_world_body = best_T1;
+                                mono_landmarks_ = std::move(best_lms);
+                                mono_keyframes_.clear();
+                                mono_keyframes_.push_back({mono_anchor_kf_rgb_, mono_anchor_kf_pose_, mono_anchor_kf_rgb_.timestamp_sec});
+                                mono_keyframes_.push_back({rgb, mono_state_.T_world_body, rgb.timestamp_sec});
+                                mono_map_initialized_ = true;
+                                out_metrics.visual_update_applied = true;
+                            }
+                        } else {
+                            // Still pure rotation (low translational parallax): if rotated > 4 deg, refresh anchor
+                            // so LK never fights large pure-rotation pixel shifts before translational motion starts!
+                            const double rot_from_anc = R_10.log().norm() * math::kRadToDeg;
+                            if (rot_from_anc >= 4.0) {
+                                mono_anchor_kf_rgb_ = rgb;
+                                mono_anchor_kf_pose_ = mono_state_.T_world_body;
+                            }
+                        }
                     }
-                } else if (kf_rot_d >= 20.0) {
+                } else {
+                    // Too few shared tracks with anchor (e.g., rotated > 40 deg before translating) -> refresh anchor cleanly
                     mono_anchor_kf_rgb_ = rgb;
                     mono_anchor_kf_pose_ = mono_state_.T_world_body;
                 }
             }
+            agnostic_status_.mode_summary = mono_map_initialized_ ? "Monocular PnP AV-SLAM" : "Mono Init (Move Sideways)";
+        } else {
+            // Predict pose prior using IMU gyro + damped constant-velocity translation
+            math::SE3d T_pred = mono_state_.T_world_body;
+            if (!imus.empty()) {
+                T_pred.so3 = T_pred.so3 * math::SO3d::exp(d_rot_body);
+            }
+            math::Vec3d dt_pred = mono_vel_world_ * (dt_frame * 0.65);
+            if (dt_pred.norm() > 0.25) dt_pred = dt_pred.normalized() * 0.25;
+            T_pred.t = T_pred.t + dt_pred;
 
-            // Fallback frame-to-frame parallax depth anchors when keyframe baseline is still building
-            if (depth_anchors.size() < 4 && baseline > 0.004) {
-                std::vector<double> depths;
-                depths.reserve(inliers.size());
-                for (const auto& f : inliers) {
-                    const double rot_u = dyaw * fx;
-                    const double rot_v = -dpitch * fy;
-                    const double ppx = std::hypot(f.du - rot_u, f.dv - rot_v);
-                    if (ppx > 0.5) {
-                        const double z_est = std::clamp((fx * baseline) / ppx, 0.55, 6.0);
-                        depths.push_back(z_est);
-                        depth_anchors.push_back({f.u1, f.v1, 1.0 / z_est});
+            // Tracking phase: track persistent 3D landmarks via pose-predicted 3-level F-B LK -> 6-DOF Huber-PnP!
+            auto pyr0 = build3LevelPyramid(prev_mono_frame_.gray_bytes, w, h);
+            auto pyr1 = build3LevelPyramid(rgb.gray_bytes, w, h);
+            std::vector<PnpObservation> obs;
+            obs.reserve(mono_landmarks_.size());
+            const double max_flow = std::max(48.0, static_cast<double>(w) * 0.25);
+            const math::SE3d T_bw_pred = T_pred.inverse();
+
+            if (!pyr0.empty() && !pyr1.empty()) {
+                for (size_t i = 0; i < mono_landmarks_.size(); ++i) {
+                    auto& lm = mono_landmarks_[i];
+                    if (!lm.active) continue;
+                    double init_u = lm.last_u;
+                    double init_v = lm.last_v;
+                    double pu_p = 0.0, pv_p = 0.0;
+                    if (projectFluPoint(T_bw_pred.transform(lm.pos_world), fx, fy, cx, cy, pu_p, pv_p) &&
+                        pu_p >= 4.0 && pv_p >= 4.0 && pu_p < w - 5.0 && pv_p < h - 5.0) {
+                        init_u = pu_p;
+                        init_v = pv_p;
                     }
-                }
-                if (!depths.empty()) {
-                    size_t mid = depths.size() / 2;
-                    std::nth_element(depths.begin(), depths.begin() + mid, depths.end());
-                    scene_depth_m = depths[mid];
+                    double u1 = 0.0, v1 = 0.0;
+                    if (!trackPointPyramidalLK(pyr0, pyr1, lm.last_u, lm.last_v, u1, v1, init_u, init_v)) {
+                        lm.missed_count++;
+                        continue;
+                    }
+                    if (std::hypot(u1 - lm.last_u, v1 - lm.last_v) > max_flow) {
+                        lm.missed_count++;
+                        continue;
+                    }
+                    double ub = 0.0, vb = 0.0;
+                    if (!trackPointPyramidalLK(pyr1, pyr0, u1, v1, ub, vb, lm.last_u, lm.last_v) ||
+                        std::hypot(ub - lm.last_u, vb - lm.last_v) > 1.75) {
+                        lm.missed_count++;
+                        continue;
+                    }
+                    obs.push_back({i, lm.pos_world, u1, v1});
                 }
             }
 
-            // Emit semi-dense colorized points using inverse-distance-weighted triangulated depth
-            // (real 3D variation across foreground/background instead of a single flat plane)
-            const double inv_default_z = 1.0 / scene_depth_m;
-            const double sigma2 = std::max(100.0, static_cast<double>(w * w) * 0.025);
-            const int stride_px = std::max(8, w / 48);
-            for (int y = 8; y < h - 8; y += stride_px) {
-                for (int x = 8; x < w - 8; x += stride_px) {
-                    size_t pix = static_cast<size_t>(y * w + x);
-                    double gx = std::abs(static_cast<double>(rgb.gray_bytes[pix + 1]) -
-                                         static_cast<double>(rgb.gray_bytes[pix - 1]));
-                    double gy = std::abs(static_cast<double>(rgb.gray_bytes[pix + w]) -
-                                         static_cast<double>(rgb.gray_bytes[pix - w]));
-                    if (gx + gy < 18.0) continue;
+            std::vector<bool> inliers;
+            size_t inl_cnt = 0;
+            double mean_err = 1e9;
+            math::SE3d T_solved = T_pred;
+            bool pnp_ok = solvePnpSe3Huber(obs, fx, fy, cx, cy, T_solved, !imus.empty(), inliers, inl_cnt, mean_err);
 
-                    double z_cam = scene_depth_m;
-                    if (!depth_anchors.empty()) {
-                        double w_sum = 0.05;  // weak prior toward median scene depth far from anchors
-                        double iz_sum = 0.05 * inv_default_z;
-                        for (const auto& da : depth_anchors) {
-                            const double dx = static_cast<double>(x) - da.u;
-                            const double dy = static_cast<double>(y) - da.v;
-                            const double d2 = dx * dx + dy * dy;
-                            if (d2 < sigma2 * 4.0) {
-                                const double wk = 1.0 / (1.0 + d2 / sigma2);
-                                w_sum += wk;
-                                iz_sum += wk * da.inv_z;
+            if (pnp_ok && inl_cnt >= 8) {
+                const double jump_m = (T_solved.t - mono_state_.T_world_body.t).norm();
+                const double jump_deg = (mono_state_.T_world_body.so3.inverse() * T_solved.so3).log().norm() * math::kRadToDeg;
+                if (jump_m < 0.65 && jump_deg < 28.0) {
+                    const math::Vec3d step_w = T_solved.t - mono_state_.T_world_body.t;
+                    mono_state_.T_world_body = T_solved;
+                    mono_vel_world_ = mono_vel_world_ * 0.5 + (step_w * (1.0 / dt_frame)) * 0.5;
+                    out_metrics.visual_update_applied = true;
+                    out_metrics.geometric_rmse_m = mean_err * 0.002;
+                    out_metrics.visual_patch_correspondences = inl_cnt;
+                    out_metrics.photometric_rmse = mean_err;
+
+                    for (size_t k = 0; k < obs.size(); ++k) {
+                        auto& lm = mono_landmarks_[obs[k].lm_idx];
+                        if (inliers[k]) {
+                            lm.last_u = obs[k].u_obs;
+                            lm.last_v = obs[k].v_obs;
+                            lm.obs_count++;
+                            lm.missed_count = 0;
+                            if (lm.obs_count >= 2) {
+                                emitWorldPoint(lm.pos_world, lm.r, lm.g, lm.b, 220.0f);
                             }
+                        } else {
+                            lm.missed_count++;
                         }
-                        z_cam = std::clamp(w_sum / std::max(1e-4, iz_sum), 0.45, 7.0);
                     }
-
-                    const double x_cam = (static_cast<double>(x) - cx) * z_cam / fx;
-                    const double y_cam = (static_cast<double>(y) - cy) * z_cam / fy;
-
-                    core::LidarPointXYZIRT p;
-                    p.x = z_cam;
-                    p.y = -x_cam;
-                    p.z = -y_cam;
-                    p.range_m = static_cast<float>(std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z));
-                    p.timestamp_sec = rgb.timestamp_sec;
-                    p.intensity = static_cast<float>(std::min(255.0, gx + gy));
-                    if (rgb.rgb_bytes.size() >= static_cast<size_t>(w * h * 3)) {
-                        p.r = rgb.rgb_bytes[pix * 3 + 0];
-                        p.g = rgb.rgb_bytes[pix * 3 + 1];
-                        p.b = rgb.rgb_bytes[pix * 3 + 2];
-                        p.colorized = true;
-                    }
-                    out_body_frame.points.push_back(p);
-                    math::Vec3d pw = mono_state_.T_world_body.transform(math::Vec3d(p.x, p.y, p.z));
-                    p.x = pw.x; p.y = pw.y; p.z = pw.z;
-                    out_world_frame.points.push_back(p);
+                } else {
+                    pnp_ok = false;
                 }
             }
-            out_metrics.visual_update_applied = true;
+
+            if (!pnp_ok) {
+                // Coast gently on IMU orientation only (never explode position on blur/occlusion!)
+                if (!imus.empty()) {
+                    mono_state_.T_world_body.so3 = mono_state_.T_world_body.so3 * math::SO3d::exp(d_rot_body);
+                }
+                mono_vel_world_ *= 0.5;
+            }
+
+            // Prune stale landmarks that fell out of view
+            size_t active_lms = 0;
+            for (auto& lm : mono_landmarks_) {
+                if (lm.missed_count >= 3) lm.active = false;
+                if (lm.active) active_lms++;
+            }
+            if (mono_landmarks_.size() > 350) {
+                mono_landmarks_.erase(
+                    std::remove_if(mono_landmarks_.begin(), mono_landmarks_.end(),
+                                   [](const MonoLandmark& l) { return !l.active; }),
+                    mono_landmarks_.end());
+            }
+
+            // Replenish landmarks via multi-view triangulation on new keyframes or low active count
+            bool need_kf = mono_keyframes_.empty() || (active_lms < 35);
+            if (!need_kf && !mono_keyframes_.empty()) {
+                const auto& last_kf = mono_keyframes_.back();
+                const double d_tr = (mono_state_.T_world_body.t - last_kf.T_world_body.t).norm();
+                const double d_rot = (last_kf.T_world_body.so3.inverse() * mono_state_.T_world_body.so3).log().norm() * math::kRadToDeg;
+                if (d_tr >= 0.12 || d_rot >= 12.0) need_kf = true;
+            }
+            if (need_kf && pnp_ok) {
+                if (const MonoKeyframe* best_kf = findBestParallaxKeyframe(0.08, 1.50)) {
+                    triangulateAgainstKeyframe(*best_kf, true);
+                }
+                mono_keyframes_.push_back({rgb, mono_state_.T_world_body, rgb.timestamp_sec});
+                if (mono_keyframes_.size() > 8) mono_keyframes_.erase(mono_keyframes_.begin());
+            }
+
+            // Re-bootstrap cleanly if all landmarks were lost (e.g. covered lens)
+            if (active_lms < 8 && !pnp_ok) {
+                mono_map_initialized_ = false;
+                mono_landmarks_.clear();
+                mono_keyframes_.clear();
+                mono_anchor_kf_rgb_ = rgb;
+                mono_anchor_kf_pose_ = mono_state_.T_world_body;
+                has_mono_anchor_kf_ = true;
+            }
+            agnostic_status_.mode_summary = "Monocular PnP AV-SLAM";
         }
     }
 
-    // Emit proper keyframes so WAL, trajectory, and Tier-2 cleanup work for Monocular-only!
+    // Emit proper keyframes so WAL, ScanContext, trajectory, and Tier-2 cleanup work cleanly!
     const double kf_trans = (mono_state_.T_world_body.t - last_mono_kf_pose_.t).norm();
     const double kf_rot_deg =
         (last_mono_kf_pose_.so3.inverse() * mono_state_.T_world_body.so3).log().norm() * math::kRadToDeg;
-    if (!out_body_frame.points.empty() && (!has_mono_kf_ || kf_trans >= 0.20 || kf_rot_deg >= 10.0)) {
+    if (!out_body_frame.points.empty() && (!has_mono_kf_ || kf_trans >= 0.25 || kf_rot_deg >= 12.0)) {
         out_metrics.keyframe_emitted = true;
         last_mono_kf_pose_ = mono_state_.T_world_body;
         has_mono_kf_ = true;
@@ -730,12 +1311,16 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
             agnostic_status_.depth_frames_fused++;
         }
     } else if (active_depth.has_value() && active_depth->valid()) {
-        // Depth-only / RGB-D standalone mode (e.g. Orbbec Gemini 336L without LiDAR):
-        // Range-gate stereo depth to 0.30..4.50 m (avoids quadratic far-field stereo noise)
-        // and convert optical camera coordinates (+Z fwd, +X right, +Y down) to FLU body frame
-        // (+X fwd, +Y left, +Z up) so AvSlamEngine gravity/floor leveling & ICP work natively.
+        // Depth-only / RGB-D standalone mode (Apple Native dToF LiDAR on iPhone/iPad Pro OR Orbbec 336L):
+        // Apple dToF LiDAR (256x192) runs at stride 2 with high-confidence + flying-pixel edge filtering
+        // for 4x denser, sharper walls than raw ARKit meshes; stereo RGB-D runs at stride 4.
+        const bool is_apple_lidar = (active_depth->provider_type == sensors::DepthProviderType::APPLE_NATIVE_LIDAR);
+        const int px_stride = is_apple_lidar ? 2 : 4;
+        const float min_r_m = is_apple_lidar ? 0.25f : 0.30f;
+        const float max_r_m = is_apple_lidar ? 4.80f : 4.50f;
+        const float min_conf = is_apple_lidar ? 0.55f : 0.30f;
         auto depth_pts_cam = sensors::LidarAnchoredDepthAligner::backProjectToPointCloud(
-            active_depth.value(), bundle.rgb_frame, 4, 0.30f, 4.50f, 0.30f);
+            active_depth.value(), bundle.rgb_frame, px_stride, min_r_m, max_r_m, min_conf);
         if (!depth_pts_cam.empty()) {
             sync_bundle.lidar_frame.frame_id = bundle.sequence_id;
             sync_bundle.lidar_frame.timestamp_start_sec = active_depth->timestamp_sec;
@@ -767,9 +1352,9 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
                 agnostic_status_.depth_frames_fused++;
             }
 
-            // If no hardware IMU is attached during Depth-only mode, synthesize a smooth
-            // optical-flow gyro prior from consecutive RGB frames so rotations don't slip!
-            if (sync_bundle.imu_measurements.size() < 2 && bundle.rgb_frame.has_value()) {
+            // If no hardware IMU and no VIO pose prior are attached during Depth-only mode, synthesize
+            // an optical-flow gyro prior from consecutive RGB frames so rotations don't slip!
+            if (!bundle.external_vio_pose.valid && sync_bundle.imu_measurements.size() < 2 && bundle.rgb_frame.has_value()) {
                 if (has_prev_depth_rgb_) {
                     double dt = active_depth->timestamp_sec - last_depth_rgb_ts_;
                     if (dt > 0.005 && dt < 0.25) {
@@ -805,20 +1390,71 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
         using_mono_fallback_ = false;
         const math::SE3d prev_pose = core_engine_.getCurrentState().T_world_body;
         const bool had_prev = (agnostic_status_.frames_processed > 0);
+
+        // Optional VIO-Guided Depth Fusion (e.g., Apple LiDAR + ARKit 6-DoF VIO prior on iPhone 14 Pro):
+        // Seeds AvSlamEngine Surfel ICP with the exact relative VIO motion delta so blank walls & fast
+        // turns NEVER slip, while AV-SLAM Surfel ICP + ScanContext Loop Closure sharpen geometry globally!
+        bool used_vio_prior = false;
+        math::SE3d vio_predicted_pose = prev_pose;
+        if (!has_lidar && bundle.external_vio_pose.valid && bundle.external_vio_pose.high_confidence) {
+            if (!has_prev_ext_vio_) {
+                vio_predicted_pose = bundle.external_vio_pose.T_world_body;
+                core_engine_.resetPose(vio_predicted_pose);
+                prev_ext_vio_pose_ = bundle.external_vio_pose.T_world_body;
+                has_prev_ext_vio_ = true;
+                sync_bundle.imu_measurements.clear();
+                sync_bundle.has_valid_imu_coverage = false;
+                used_vio_prior = true;
+            } else {
+                const math::SE3d dT_vio = prev_ext_vio_pose_.inverse() * bundle.external_vio_pose.T_world_body;
+                const double dv_m = dT_vio.t.norm();
+                const double dv_deg = dT_vio.so3.log().norm() * math::kRadToDeg;
+                prev_ext_vio_pose_ = bundle.external_vio_pose.T_world_body;
+                if (std::isfinite(dv_m) && dv_m < 0.75 && dv_deg < 35.0) {
+                    vio_predicted_pose = prev_pose * dT_vio;
+                    core_engine_.resetPose(vio_predicted_pose);
+                    // Avoid double-integrating CoreMotion IMU on top of VIO delta
+                    sync_bundle.imu_measurements.clear();
+                    sync_bundle.has_valid_imu_coverage = false;
+                    used_vio_prior = true;
+                }
+            }
+            if (active_depth.has_value() && active_depth->provider_type == sensors::DepthProviderType::APPLE_NATIVE_LIDAR) {
+                agnostic_status_.mode_summary = "Apple LiDAR + VIO + AV-SLAM";
+            }
+        }
+
         ok = core_engine_.processBundle(sync_bundle, out_body_frame, out_world_frame, out_metrics);
         if (ok) {
-            // Sanity guard for narrow-FOV Depth-only (336L) scans: prevent single-frame
-            // velocity/gravity blowups (e.g. >0.35m or >25 deg jump in 33ms)
+            // Sanity guard for narrow-FOV Depth-only scans: prevent blank-wall ICP slippage / velocity blowups
             if (!has_lidar && had_prev) {
                 const math::SE3d cur_pose = core_engine_.getCurrentState().T_world_body;
-                const double jump_m = (cur_pose.t - prev_pose.t).norm();
-                const double jump_deg =
-                    (prev_pose.so3.inverse() * cur_pose.so3).log().norm() * math::kRadToDeg;
-                if (jump_m > 0.35 || jump_deg > 25.0 || !std::isfinite(jump_m)) {
-                    core_engine_.resetPose(prev_pose);
-                    out_world_frame.points.clear();
-                    out_metrics.keyframe_emitted = false;
-                    return false;
+                if (used_vio_prior) {
+                    // Compare AV-SLAM Surfel ICP result against VIO motion prior:
+                    // keep millimeter Surfel ICP refinement when consistent, clamp back to VIO prior on blank walls!
+                    const double dev_m = (cur_pose.t - vio_predicted_pose.t).norm();
+                    const double dev_deg =
+                        (vio_predicted_pose.so3.inverse() * cur_pose.so3).log().norm() * math::kRadToDeg;
+                    if (dev_m > 0.14 || dev_deg > 8.0 || !std::isfinite(dev_m)) {
+                        core_engine_.resetPose(vio_predicted_pose);
+                        out_world_frame.points.resize(out_body_frame.points.size());
+                        for (size_t i = 0; i < out_body_frame.points.size(); ++i) {
+                            auto pw = out_body_frame.points[i];
+                            const math::Vec3d vw = vio_predicted_pose.transform(math::Vec3d(pw.x, pw.y, pw.z));
+                            pw.x = vw.x; pw.y = vw.y; pw.z = vw.z;
+                            out_world_frame.points[i] = pw;
+                        }
+                    }
+                } else {
+                    const double jump_m = (cur_pose.t - prev_pose.t).norm();
+                    const double jump_deg =
+                        (prev_pose.so3.inverse() * cur_pose.so3).log().norm() * math::kRadToDeg;
+                    if (jump_m > 0.35 || jump_deg > 25.0 || !std::isfinite(jump_m)) {
+                        core_engine_.resetPose(prev_pose);
+                        out_world_frame.points.clear();
+                        out_metrics.keyframe_emitted = false;
+                        return false;
+                    }
                 }
             }
             // Post-LIO Zero-Ghosting Multi-LiDAR Fusion in Primary's clean motion-compensated BODY frame:
@@ -1069,6 +1705,7 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
         }
     } else if (bundle.rgb_frame.has_value()) {
         ok = runMonocularDirectStep(bundle.rgb_frame.value(), bundle.imu_measurements,
+                                    bundle.external_vio_pose, bundle.auxiliary_sparse_points_body,
                                     out_body_frame, out_world_frame, out_metrics);
     }
 

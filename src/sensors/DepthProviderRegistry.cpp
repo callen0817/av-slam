@@ -176,13 +176,31 @@ std::vector<core::LidarPointXYZIRT> LidarAnchoredDepthAligner::backProjectToPoin
                          rgb_frame->intrinsics.width > 0 && rgb_frame->intrinsics.height > 0 &&
                          rgb_frame->rgb_bytes.size() >= static_cast<size_t>(rgb_frame->intrinsics.width * rgb_frame->intrinsics.height * 3);
 
+    const bool filter_edges = (depth_frame.width >= 16 && depth_frame.height >= 16);
     for (int v = 0; v < depth_frame.height; v += step) {
         for (int u = 0; u < depth_frame.width; u += step) {
             size_t idx = static_cast<size_t>(v * depth_frame.width + u);
-            if (has_conf && depth_frame.confidence_data[idx] < min_confidence) continue;
+            const float conf = has_conf ? depth_frame.confidence_data[idx] : 0.85f;
+            if (has_conf && conf < min_confidence) continue;
 
             float z = depth_frame.sampleMetricDepthMeters(u, v);
             if (z < min_depth_m || z > max_depth_m) continue;
+
+            // Depth-discontinuity flying-pixel filter (rejects dToF LiDAR / stereo edge-bleed veils
+            // between foreground objects and background walls — sharper edges than raw ARKit meshes!)
+            if (filter_edges && u > 0 && v > 0 && u + 1 < depth_frame.width && v + 1 < depth_frame.height) {
+                const float max_jump = std::max(0.08f, 0.08f * z);
+                const float zL = depth_frame.sampleMetricDepthMeters(u - 1, v);
+                const float zR = depth_frame.sampleMetricDepthMeters(u + 1, v);
+                const float zU = depth_frame.sampleMetricDepthMeters(u, v - 1);
+                const float zD = depth_frame.sampleMetricDepthMeters(u, v + 1);
+                if ((zL > 0.0f && std::abs(z - zL) > max_jump) ||
+                    (zR > 0.0f && std::abs(z - zR) > max_jump) ||
+                    (zU > 0.0f && std::abs(z - zU) > max_jump) ||
+                    (zD > 0.0f && std::abs(z - zD) > max_jump)) {
+                    continue;
+                }
+            }
 
             core::LidarPointXYZIRT p;
             p.x = (static_cast<double>(u) - cx) * z / fx;
@@ -190,12 +208,16 @@ std::vector<core::LidarPointXYZIRT> LidarAnchoredDepthAligner::backProjectToPoin
             p.z = static_cast<double>(z);
             p.range_m = std::sqrt(static_cast<float>(p.x * p.x + p.y * p.y + p.z * p.z));
             p.timestamp_sec = depth_frame.timestamp_sec;
-            p.intensity = has_conf ? (depth_frame.confidence_data[idx] * 255.0f) : 180.0f;
+            p.intensity = has_conf ? (conf * 255.0f) : 180.0f;
+            // Encode RGB sharpness quality (distance + confidence) in status_flags bits [2..7]
+            const float dist_score = std::clamp(1.0f - (z - 0.4f) / 4.5f, 0.05f, 1.0f);
+            const uint8_t q6 = static_cast<uint8_t>(std::clamp(conf * dist_score * 63.0f, 1.0f, 63.0f));
+            p.status_flags = static_cast<uint8_t>(q6 << 2);
 
             if (has_rgb) {
-                int ru = std::clamp(static_cast<int>(std::round(static_cast<double>(u) * rgb_frame->intrinsics.width / depth_frame.width)),
+                int ru = std::clamp(static_cast<int>(std::floor((static_cast<double>(u) + 0.5) * rgb_frame->intrinsics.width / depth_frame.width)),
                                     0, rgb_frame->intrinsics.width - 1);
-                int rv = std::clamp(static_cast<int>(std::round(static_cast<double>(v) * rgb_frame->intrinsics.height / depth_frame.height)),
+                int rv = std::clamp(static_cast<int>(std::floor((static_cast<double>(v) + 0.5) * rgb_frame->intrinsics.height / depth_frame.height)),
                                     0, rgb_frame->intrinsics.height - 1);
                 size_t ridx = static_cast<size_t>((rv * rgb_frame->intrinsics.width + ru) * 3);
                 p.r = rgb_frame->rgb_bytes[ridx + 0];

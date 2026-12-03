@@ -64,6 +64,16 @@ struct ExtrinsicDepthInput {
     math::SE3d T_primary_depth{math::SE3d::Identity()};
 };
 
+// Optional platform-agnostic external 6-DoF VIO/odometry pose prior (e.g., hardware VIO module,
+// VITURE Carina 6-DoF, or iOS ARKit sensor hub) already expressed in AV-SLAM FLU world/body frame.
+// Strictly an optional sensor input: avslam_core remains 100% clean-room proprietary C++17.
+struct ExternalPosePrior {
+    math::SE3d T_world_body{math::SE3d::Identity()};
+    double timestamp_sec{0.0};
+    bool valid{false};
+    bool high_confidence{false};
+};
+
 // Universal sensor-agnostic input bundle: populate ANY N sensors of ANY modality simultaneously
 // (N LiDARs + N Depth Cameras + N RGB Cameras + independent Primary IMU + N GNSS/RTK receivers).
 struct UniversalSensorBundle {
@@ -79,6 +89,8 @@ struct UniversalSensorBundle {
     std::vector<core::ImuMeasurement> imu_measurements;
     std::optional<sensors::GnssRtkMeasurement> gnss_fix;
     std::vector<sensors::GnssRtkMeasurement> extra_gnss_fixes;
+    ExternalPosePrior external_vio_pose{};
+    std::vector<core::LidarPointXYZIRT> auxiliary_sparse_points_body;
 
     uint32_t activeChannelMask() const {
         uint32_t m = SENSOR_NONE;
@@ -154,8 +166,27 @@ public:
     static std::string describeChannelMask(uint32_t mask);
 
 private:
+    struct MonoLandmark {
+        uint64_t id{0};
+        math::Vec3d pos_world{0.0, 0.0, 0.0};
+        uint8_t r{200}, g{200}, b{200};
+        int obs_count{1};
+        int missed_count{0};
+        double last_u{0.0};
+        double last_v{0.0};
+        bool active{true};
+    };
+
+    struct MonoKeyframe {
+        core::RgbFrame rgb;
+        math::SE3d T_world_body{math::SE3d::Identity()};
+        double timestamp_sec{0.0};
+    };
+
     bool runMonocularDirectStep(const core::RgbFrame& rgb,
                                 const std::vector<core::ImuMeasurement>& imus,
+                                const ExternalPosePrior& vio_prior,
+                                const std::vector<core::LidarPointXYZIRT>& aux_sparse_body,
                                 core::LidarFrame& out_body_frame,
                                 core::LidarFrame& out_world_frame,
                                 EstimatorMetrics& out_metrics);
@@ -167,17 +198,27 @@ private:
     core::ExtrinsicCalibrationProfile cam_extrinsics_{};
     AgnosticSlamStatus agnostic_status_{};
 
-    // Monocular-only & optical-flow helper state
+    // Proprietary Clean-Room Monocular Landmark-Map VIO / PnP SLAM state
     bool has_prev_mono_frame_{false};
     core::RgbFrame prev_mono_frame_{};
     bool has_mono_anchor_kf_{false};
     core::RgbFrame mono_anchor_kf_rgb_{};
     math::SE3d mono_anchor_kf_pose_{math::SE3d::Identity()};
+    bool mono_map_initialized_{false};
+    bool mono_imu_gravity_aligned_{false};
+    uint64_t mono_next_landmark_id_{1};
+    std::vector<MonoLandmark> mono_landmarks_;
+    std::vector<MonoKeyframe> mono_keyframes_;
+    math::Vec3d mono_vel_world_{0.0, 0.0, 0.0};
     core::SlamState mono_state_{};
     math::SE3d last_mono_kf_pose_{math::SE3d::Identity()};
     bool has_mono_kf_{false};
     std::vector<core::SlamState> mono_trajectory_;
     bool using_mono_fallback_{false};
+
+    // External VIO pose prior tracking (platform-agnostic relative delta fusion)
+    bool has_prev_ext_vio_{false};
+    math::SE3d prev_ext_vio_pose_{math::SE3d::Identity()};
 
     // Optical-flow rotation prior for IMU-less Depth-only mode
     bool has_prev_depth_rgb_{false};
