@@ -604,17 +604,45 @@ std::vector<core::LidarPointXYZIRT> PoseGraphOptimizer::buildGloballyConsistentP
                     pt.y = pw.y;
                     pt.z = pw.z;
                     merged.emplace(vk, pt);
-                } else if (src.colorized && !it->second.colorized) {
-                    it->second.r = src.r;
-                    it->second.g = src.g;
-                    it->second.b = src.b;
-                    it->second.colorized = true;
+                } else if (src.colorized) {
+                    const uint8_t new_q = static_cast<uint8_t>((src.status_flags >> 2) & 0x3Fu);
+                    const uint8_t old_q = static_cast<uint8_t>((it->second.status_flags >> 2) & 0x3Fu);
+                    if (!it->second.colorized || new_q > static_cast<uint8_t>(old_q + 8u)) {
+                        it->second.r = src.r;
+                        it->second.g = src.g;
+                        it->second.b = src.b;
+                        it->second.colorized = true;
+                        it->second.status_flags = src.status_flags;
+                    }
                 }
             }
         }
 
+        // Color-Priority Filter: suppress redundant uncolorized grayscale voxels immediately adjacent
+        // to colorized surface voxels so lingering in an area preserves clean colorized geometry!
+        static constexpr int64_t kAdj6[6][3] = {
+            {1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}
+        };
         global_points.reserve(merged.size());
-        for (const auto& kv : merged) global_points.push_back(kv.second);
+        for (const auto& kv : merged) {
+            if (!kv.second.colorized) {
+                bool near_colorized = false;
+                for (int n = 0; n < 6; ++n) {
+                    const slam::VoxelKey nk{
+                        kv.first.x + kAdj6[n][0],
+                        kv.first.y + kAdj6[n][1],
+                        kv.first.z + kAdj6[n][2]
+                    };
+                    auto nit = merged.find(nk);
+                    if (nit != merged.end() && nit->second.colorized) {
+                        near_colorized = true;
+                        break;
+                    }
+                }
+                if (near_colorized) continue;
+            }
+            global_points.push_back(kv.second);
+        }
         return global_points;
     }
 
