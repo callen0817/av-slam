@@ -1104,17 +1104,19 @@ bool AvSlamEngine::processSingleSweep(const sync::SyncBundle& bundle,
             state_.timestamp_sec = bundle.lidar_frame.timestamp_end_sec;
             state_.status = core::TrackingStatus::TRACKING_LIO;
         }
-    } else if (!imu_gravity_initialized_ && !bundle.imu_measurements.empty() && trajectory_.size() <= 5) {
-        // Late IMU packets arrived right after an IMU-empty Sweep 0: initialize true gravity cleanly
-        // and discard the 1-5 un-leveled warmup sweeps so the room never tilts 30+ deg!
+    } else if (!imu_gravity_initialized_ && !bundle.imu_measurements.empty()) {
+        // Late IMU packets arrived after IMU-empty warmup sweep(s) (e.g. during Airy port promotion):
+        // initialize true gravity cleanly so 200Hz IMU deskewing & leveling are NEVER locked out!
         if (!initializeImuGravity(bundle.imu_measurements)) {
             return false;
         }
         imu_gravity_initialized_ = true;
-        surfel_map_.clear();
-        trajectory_.clear();
-        recent_pose_history_.clear();
-        has_first_keyframe_ = false;
+        if (trajectory_.size() <= 30) {
+            surfel_map_.clear();
+            trajectory_.clear();
+            recent_pose_history_.clear();
+            has_first_keyframe_ = false;
+        }
     }
 
     // Guard against uninitialized timestamp_sec (e.g. after resetPose() before first sweep)
