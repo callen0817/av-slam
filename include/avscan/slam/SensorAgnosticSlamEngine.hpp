@@ -64,6 +64,24 @@ struct ExtrinsicDepthInput {
     math::SE3d T_primary_depth{math::SE3d::Identity()};
 };
 
+// Auxiliary standalone external IMU input (e.g. Inertial Sense uINS-3 / IMX-5) used to fine-tune
+// orientation/gravity after online gyro-matched rotation alignment R_primary_ext (never assumes rigid mount!)
+struct ExtrinsicImuInput {
+    std::string sensor_id;
+    std::string parent_rig_id{"primary"};
+    std::vector<core::ImuMeasurement> samples;
+};
+
+struct ExternalImuAlignStatus {
+    std::string sensor_id;
+    std::string parent_rig_id{"primary"};
+    math::SO3d R_primary_ext{};
+    bool locked{false};
+    double residual_deg{180.0};
+    size_t sample_pairs{0};
+    math::Mat3d cross_cov{math::Mat3d::Zero()};
+};
+
 // Optional platform-agnostic external 6-DoF VIO/odometry pose prior (e.g., hardware VIO module,
 // VITURE Carina 6-DoF, or iOS ARKit sensor hub) already expressed in AV-SLAM FLU world/body frame.
 // Strictly an optional sensor input: avslam_core remains 100% clean-room proprietary C++17.
@@ -75,7 +93,7 @@ struct ExternalPosePrior {
 };
 
 // Universal sensor-agnostic input bundle: populate ANY N sensors of ANY modality simultaneously
-// (N LiDARs + N Depth Cameras + N RGB Cameras + independent Primary IMU + N GNSS/RTK receivers).
+// (N LiDARs + N Depth Cameras + N RGB Cameras + Primary IMU + N External Fine-Tune IMUs + N GNSS/RTK receivers).
 struct UniversalSensorBundle {
     uint64_t sequence_id{0};
     double timestamp_sec{0.0};
@@ -87,6 +105,7 @@ struct UniversalSensorBundle {
     std::optional<core::RgbFrame> rgb_frame;
     std::vector<ExtrinsicRgbInput> extra_rgb_frames;
     std::vector<core::ImuMeasurement> imu_measurements;
+    std::vector<ExtrinsicImuInput> extra_imu_frames;
     std::optional<sensors::GnssRtkMeasurement> gnss_fix;
     std::vector<sensors::GnssRtkMeasurement> extra_gnss_fixes;
     ExternalPosePrior external_vio_pose{};
@@ -132,7 +151,10 @@ struct AgnosticSlamStatus {
     size_t depth_frames_fused{0};
     size_t monocular_frames_tracked{0};
     size_t gnss_factors_applied{0};
+    size_t gnss_outliers_rejected{0};
+    bool dual_antenna_heading_locked{false};
     double last_gnss_residual_m{0.0};
+    size_t external_imus_locked{0};
 };
 
 // Single unified sensor-agnostic AV-SLAM engine:
@@ -158,6 +180,9 @@ public:
     AgnosticSlamStatus getAgnosticStatus() const { return agnostic_status_; }
     std::unordered_map<std::string, LidarExtrinsicCalibStatus> getLidarExtrinsicStatuses() const {
         return lidar_extrinsic_calib_;
+    }
+    std::unordered_map<std::string, ExternalImuAlignStatus> getExternalImuStatuses() const {
+        return external_imu_align_;
     }
     void resetLidarExtrinsicCalibration(const std::string& sensor_id = "");
     AvSlamEngine& coreEngine() { return core_engine_; }
@@ -192,6 +217,10 @@ private:
                                 EstimatorMetrics& out_metrics);
 
     void fuseGnssRtkMeasurement(const sensors::GnssRtkMeasurement& fix);
+    void fuseMultiGnssRtkMeasurements(const std::vector<const sensors::GnssRtkMeasurement*>& fixes);
+    void updateExternalImuFineTuning(const std::vector<core::ImuMeasurement>& primary_imus,
+                                     const std::vector<ExtrinsicImuInput>& extra_imus,
+                                     double sweep_dt_sec);
 
     AvSlamEngine core_engine_;
     std::shared_ptr<sensors::IDepthProvider> depth_provider_;
@@ -225,13 +254,20 @@ private:
     core::RgbFrame prev_depth_rgb_{};
     double last_depth_rgb_ts_{0.0};
 
-    // Geodetic ENU offset alignment
+    // Geodetic ENU per-receiver anchor offsets (auto-compensates lever arms between uINS-3 & IMX-5!)
     bool has_gnss_anchor_{false};
     math::Vec3d gnss_world_offset_m_{0.0, 0.0, 0.0};
+    std::unordered_map<std::string, math::Vec3d> gnss_source_offsets_;
+    bool has_dual_heading_anchor_{false};
+    double dual_heading_yaw_offset_rad_{0.0};
 
     // Real-time LiDAR-to-LiDAR automatic GICP extrinsic calibrator
     backend::GicpVerifier multi_lidar_gicp_;
     std::unordered_map<std::string, LidarExtrinsicCalibStatus> lidar_extrinsic_calib_;
+
+    // Online gyro-matched 3-DOF rotation alignment for standalone external IMUs (uINS-3 / IMX-5)
+    std::unordered_map<std::string, ExternalImuAlignStatus> external_imu_align_;
+    std::unordered_map<std::string, std::vector<std::pair<math::Vec3d, math::Vec3d>>> external_imu_vec_pairs_;
 };
 
 }  // namespace slam

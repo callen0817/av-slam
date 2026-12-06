@@ -109,6 +109,9 @@ public:
 
     core::SlamState getCurrentState() const override { return state_; }
     void resetPose(const math::SE3d& new_T_world_body) override;
+    // Smoothly apply an external pose refinement (e.g. Multi-RTK / External IMU fine-tune)
+    // WITHOUT zeroing the LIO velocity state during walking or driving!
+    void applyPoseCorrection(const math::SE3d& corrected_T_world_body);
     void reset() override;
 
     std::string getLicenseIdentifier() const override {

@@ -704,7 +704,12 @@ void SensorAgnosticSlamEngine::reset() {
     last_depth_rgb_ts_ = 0.0;
     has_gnss_anchor_ = false;
     gnss_world_offset_m_ = {0.0, 0.0, 0.0};
+    gnss_source_offsets_.clear();
+    has_dual_heading_anchor_ = false;
+    dual_heading_yaw_offset_rad_ = 0.0;
     lidar_extrinsic_calib_.clear();
+    external_imu_align_.clear();
+    external_imu_vec_pairs_.clear();
 }
 
 std::string SensorAgnosticSlamEngine::describeChannelMask(uint32_t mask) {
@@ -724,23 +729,106 @@ std::string SensorAgnosticSlamEngine::describeChannelMask(uint32_t mask) {
 
 void SensorAgnosticSlamEngine::fuseGnssRtkMeasurement(const sensors::GnssRtkMeasurement& fix) {
     if (!fix.valid) return;
+    std::vector<const sensors::GnssRtkMeasurement*> one{&fix};
+    fuseMultiGnssRtkMeasurements(one);
+}
+
+void SensorAgnosticSlamEngine::fuseMultiGnssRtkMeasurements(
+    const std::vector<const sensors::GnssRtkMeasurement*>& fixes) {
+    if (fixes.empty()) return;
     core::SlamState st = getCurrentState();
 
-    if (!has_gnss_anchor_) {
-        gnss_world_offset_m_ = st.T_world_body.t - fix.enu_position_m;
-        has_gnss_anchor_ = true;
+    // 1. Anchor each receiver's static ENU lever-arm offset independently on its first valid fix
+    //    (so uINS-3 on Airy #1 and IMX-5 30cm away on Airy #2 project cleanly to the exact same body center!)
+    struct CandidateFix {
+        const sensors::GnssRtkMeasurement* raw{nullptr};
+        math::Vec3d target_world{0.0, 0.0, 0.0};
+        double h_sigma{10.0};
+        double v_sigma{20.0};
+    };
+    std::vector<CandidateFix> cands;
+    cands.reserve(fixes.size());
+
+    for (const auto* f : fixes) {
+        if (!f || !f->valid) continue;
+        const std::string key = f->source_id.empty() ? std::string("primary_gnss") : f->source_id;
+        auto it = gnss_source_offsets_.find(key);
+        if (it == gnss_source_offsets_.end()) {
+            const math::Vec3d off = st.T_world_body.t - f->enu_position_m;
+            gnss_source_offsets_[key] = off;
+            if (!has_gnss_anchor_) {
+                gnss_world_offset_m_ = off;
+                has_gnss_anchor_ = true;
+            }
+            it = gnss_source_offsets_.find(key);
+        }
+        CandidateFix cf;
+        cf.raw = f;
+        cf.target_world = f->enu_position_m + it->second;
+        cf.h_sigma = std::max(0.015, f->horizontal_sigma_m);
+        cf.v_sigma = std::max(0.025, f->vertical_sigma_m);
+        cands.push_back(cf);
     }
+    if (cands.empty()) return;
 
-    const math::Vec3d target_world = fix.enu_position_m + gnss_world_offset_m_;
-    const math::Vec3d residual = target_world - st.T_world_body.t;
+    // 2. Multipath Cross-Check when >= 2 RTK/GNSS receivers report simultaneously:
+    //    Use the tightest-sigma fix as reference and reject any receiver disagreeing > 3*sigma_comb + 0.35m!
+    size_t best_idx = 0;
+    for (size_t i = 1; i < cands.size(); ++i) {
+        if (cands[i].h_sigma < cands[best_idx].h_sigma) best_idx = i;
+    }
+    const auto& ref = cands[best_idx];
+
+    double sum_wxy = 0.0, sum_wz = 0.0;
+    double sum_x = 0.0, sum_y = 0.0, sum_z = 0.0;
+    sensors::GnssFixQuality best_q = ref.raw->fix_quality;
+    bool any_heading = false;
+    double sum_sin_h = 0.0, sum_cos_h = 0.0;
+
+    for (size_t i = 0; i < cands.size(); ++i) {
+        const auto& c = cands[i];
+        if (cands.size() >= 2 && i != best_idx) {
+            const double d_xy = std::hypot(c.target_world.x - ref.target_world.x,
+                                           c.target_world.y - ref.target_world.y);
+            const double gate = 3.0 * std::hypot(c.h_sigma, ref.h_sigma) + 0.35;
+            if (d_xy > gate) {
+                agnostic_status_.gnss_outliers_rejected++;
+                continue;
+            }
+        }
+        const double wxy = 1.0 / (c.h_sigma * c.h_sigma);
+        const double wz  = 1.0 / (c.v_sigma * c.v_sigma);
+        sum_wxy += wxy;
+        sum_wz  += wz;
+        sum_x += wxy * c.target_world.x;
+        sum_y += wxy * c.target_world.y;
+        sum_z += wz  * c.target_world.z;
+        if (static_cast<int>(c.raw->fix_quality) == static_cast<int>(sensors::GnssFixQuality::RTK_FIXED) ||
+            (best_q != sensors::GnssFixQuality::RTK_FIXED &&
+             static_cast<int>(c.raw->fix_quality) > static_cast<int>(best_q))) {
+            best_q = c.raw->fix_quality;
+        }
+        if (c.raw->has_dual_antenna_heading) {
+            const double h_rad = c.raw->heading_deg * math::kDegToRad;
+            const double hw = 1.0 / std::max(0.25, c.raw->heading_sigma_deg * c.raw->heading_sigma_deg);
+            sum_sin_h += hw * std::sin(h_rad);
+            sum_cos_h += hw * std::cos(h_rad);
+            any_heading = true;
+        }
+    }
+    if (sum_wxy <= 0.0 || sum_wz <= 0.0) return;
+
+    // 3. Exact Inverse-Variance Fused Target + Tighter Combined Covariance
+    const math::Vec3d fused_target(sum_x / sum_wxy, sum_y / sum_wxy, sum_z / sum_wz);
+    const double h_var = 1.0 / sum_wxy;
+    const double v_var = 1.0 / sum_wz;
+    const math::Vec3d residual = fused_target - st.T_world_body.t;
+
     agnostic_status_.last_gnss_residual_m = residual.norm();
-    agnostic_status_.latest_gnss_quality = fix.fix_quality;
-    agnostic_status_.gnss_rtk_locked = (fix.fix_quality == sensors::GnssFixQuality::RTK_FIXED ||
-                                        fix.fix_quality == sensors::GnssFixQuality::RTK_FLOAT);
+    agnostic_status_.latest_gnss_quality = best_q;
+    agnostic_status_.gnss_rtk_locked = (best_q == sensors::GnssFixQuality::RTK_FIXED ||
+                                        best_q == sensors::GnssFixQuality::RTK_FLOAT);
 
-    // Covariance-weighted Kalman blend (RTK_FIXED ~2cm pulls strongly, single GPS ~2.5m pulls gently)
-    const double h_var = std::max(1e-4, fix.horizontal_sigma_m * fix.horizontal_sigma_m);
-    const double v_var = std::max(1e-4, fix.vertical_sigma_m * fix.vertical_sigma_m);
     const double prior_var = std::max(0.02, st.position_uncertainty_m * st.position_uncertainty_m);
     const double k_xy = std::clamp(prior_var / (prior_var + h_var), 0.02, 0.85);
     const double k_z  = std::clamp(prior_var / (prior_var + v_var), 0.01, 0.65);
@@ -750,12 +838,213 @@ void SensorAgnosticSlamEngine::fuseGnssRtkMeasurement(const sensors::GnssRtkMeas
     fused.t.y += k_xy * residual.y;
     fused.t.z += k_z  * residual.z;
 
+    // 4. Optional Dual-Antenna True Heading ($GPHDT / $GNHDT) yaw stabilization
+    if (any_heading) {
+        // Convert compass clockwise-from-North heading -> CCW yaw in FLU/ENU (+Z up)
+        const double hdg_cw_rad = std::atan2(sum_sin_h, sum_cos_h);
+        const double meas_yaw_rad = -hdg_cw_rad;
+        const double cur_yaw_rad = std::atan2(fused.so3.R(1, 0), fused.so3.R(0, 0));
+        if (!has_dual_heading_anchor_) {
+            dual_heading_yaw_offset_rad_ = cur_yaw_rad - meas_yaw_rad;
+            has_dual_heading_anchor_ = true;
+        }
+        double target_yaw = meas_yaw_rad + dual_heading_yaw_offset_rad_;
+        double yaw_err = target_yaw - cur_yaw_rad;
+        while (yaw_err >  math::kPi) yaw_err -= 2.0 * math::kPi;
+        while (yaw_err < -math::kPi) yaw_err += 2.0 * math::kPi;
+        const double dyaw = std::clamp(0.18 * yaw_err, -2.5 * math::kDegToRad, 2.5 * math::kDegToRad);
+        fused.so3 = math::SO3d::exp(math::Vec3d(0.0, 0.0, dyaw)) * fused.so3;
+        fused.so3.normalize();
+        agnostic_status_.dual_antenna_heading_locked = true;
+    }
+
     if (using_mono_fallback_) {
         mono_state_.T_world_body = fused;
     } else {
-        core_engine_.resetPose(fused);
+        core_engine_.applyPoseCorrection(fused);
     }
     agnostic_status_.gnss_factors_applied++;
+}
+
+namespace {
+
+// Clean-room Horn 4x4 Davenport K-matrix SO(3) optimal rotation solver (maximizes tr(R^T * M))
+// Guaranteed det(R) = +1 with zero SVD/Eigen dependency!
+math::SO3d solveHornRotationFromCrossCov(const math::Mat3d& M) {
+    const double Sxx = M(0, 0), Sxy = M(0, 1), Sxz = M(0, 2);
+    const double Syx = M(1, 0), Syy = M(1, 1), Syz = M(1, 2);
+    const double Szx = M(2, 0), Szy = M(2, 1), Szz = M(2, 2);
+
+    // Horn's 4x4 symmetric Davenport K-matrix maximizing tr(R(q)^T * M) for q = [w, x, y, z]
+    double A[4][4] = {
+        { Sxx + Syy + Szz,  Szy - Syz,        Sxz - Szx,        Syx - Sxy       },
+        { Szy - Syz,        Sxx - Syy - Szz,  Sxy + Syx,        Szx + Sxz       },
+        { Sxz - Szx,        Sxy + Syx,       -Sxx + Syy - Szz,  Syz + Szy       },
+        { Syx - Sxy,        Szx + Sxz,        Syz + Szy,       -Sxx - Syy + Szz }
+    };
+    double V[4][4] = {
+        {1,0,0,0}, {0,1,0,0}, {0,0,1,0}, {0,0,0,1}
+    };
+
+    // Cyclic Jacobi eigensolver for 4x4 symmetric matrix (~20 sweeps -> machine precision)
+    for (int sweep = 0; sweep < 25; ++sweep) {
+        double off = 0.0;
+        for (int p = 0; p < 4; ++p)
+            for (int q = p + 1; q < 4; ++q)
+                off += std::abs(A[p][q]);
+        if (off < 1e-12) break;
+        for (int p = 0; p < 4; ++p) {
+            for (int q = p + 1; q < 4; ++q) {
+                const double apq = A[p][q];
+                if (std::abs(apq) < 1e-14) continue;
+                const double tau = (A[q][q] - A[p][p]) / (2.0 * apq);
+                const double t = (tau >= 0.0)
+                    ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                    : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+                const double c = 1.0 / std::sqrt(1.0 + t * t);
+                const double s = t * c;
+
+                const double app = A[p][p], aqq = A[q][q];
+                A[p][p] = app - t * apq;
+                A[q][q] = aqq + t * apq;
+                A[p][q] = A[q][p] = 0.0;
+                for (int r = 0; r < 4; ++r) {
+                    if (r == p || r == q) continue;
+                    const double arp = A[r][p], arq = A[r][q];
+                    A[r][p] = A[p][r] = c * arp - s * arq;
+                    A[r][q] = A[q][r] = s * arp + c * arq;
+                }
+                for (int r = 0; r < 4; ++r) {
+                    const double vrp = V[r][p], vrq = V[r][q];
+                    V[r][p] = c * vrp - s * vrq;
+                    V[r][q] = s * vrp + c * vrq;
+                }
+            }
+        }
+    }
+
+    int best_col = 0;
+    for (int c = 1; c < 4; ++c) {
+        if (A[c][c] > A[best_col][best_col]) best_col = c;
+    }
+    // Quatd constructor takes (x, y, z, w) while A[4][4] eigenvector rows are [w, x, y, z]!
+    math::Quatd q(V[1][best_col], V[2][best_col], V[3][best_col], V[0][best_col]);
+    q.normalize();
+    // Horn's N-matrix for M = sum(a * b^T) yields R such that R * b ≈ a (or transpose depending on sign);
+    // verify both R and R^T against tr(R^T * M) and pick the exact maximizer!
+    math::Mat3d R1 = q.toRotationMatrix();
+    math::Mat3d R2 = R1.transpose();
+    auto scoreMat = [&](const math::Mat3d& R) {
+        double tr = 0.0;
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                tr += R(i, j) * M(i, j);
+        return tr;
+    };
+    math::SO3d out(scoreMat(R1) >= scoreMat(R2) ? R1 : R2);
+    out.normalize();
+    return out;
+}
+
+}  // namespace
+
+void SensorAgnosticSlamEngine::updateExternalImuFineTuning(
+    const std::vector<core::ImuMeasurement>& primary_imus,
+    const std::vector<ExtrinsicImuInput>& extra_imus,
+    double sweep_dt_sec) {
+    if (primary_imus.empty() || extra_imus.empty()) return;
+
+    // Mean angular velocity & gravity in Primary rigid body frame
+    math::Vec3d w_prim{0.0, 0.0, 0.0};
+    math::Vec3d a_prim{0.0, 0.0, 0.0};
+    for (const auto& m : primary_imus) {
+        w_prim += m.gyro_rads;
+        a_prim += m.accel_mps2;
+    }
+    const double inv_p = 1.0 / static_cast<double>(primary_imus.size());
+    w_prim *= inv_p;
+    a_prim *= inv_p;
+    const double w_prim_norm = w_prim.norm();
+    const double a_prim_norm = a_prim.norm();
+
+    size_t locked_count = 0;
+    for (const auto& ex : extra_imus) {
+        if (ex.samples.empty()) continue;
+        const std::string sid = ex.sensor_id.empty() ? std::string("ext_imu") : ex.sensor_id;
+        auto& st = external_imu_align_[sid];
+        st.sensor_id = sid;
+        st.parent_rig_id = ex.parent_rig_id.empty() ? std::string("primary") : ex.parent_rig_id;
+
+        math::Vec3d w_ext{0.0, 0.0, 0.0};
+        math::Vec3d a_ext{0.0, 0.0, 0.0};
+        for (const auto& m : ex.samples) {
+            w_ext += m.gyro_rads;
+            a_ext += m.accel_mps2;
+        }
+        const double inv_e = 1.0 / static_cast<double>(ex.samples.size());
+        w_ext *= inv_e;
+        a_ext *= inv_e;
+        const double w_ext_norm = w_ext.norm();
+        const double a_ext_norm = a_ext.norm();
+
+        auto& pairs = external_imu_vec_pairs_[sid];
+        bool added_pair = false;
+        // 1. Dynamic angular velocity match (strongest constraint across all 3 axes when turning!)
+        if (w_prim_norm > 0.12 && w_ext_norm > 0.12 &&
+            std::abs(w_prim_norm - w_ext_norm) < 0.35 * std::max(w_prim_norm, w_ext_norm)) {
+            const math::Vec3d up = w_prim.normalized();
+            const math::Vec3d ue = w_ext.normalized();
+            st.cross_cov = st.cross_cov + math::Mat3d::OuterProduct(up, ue);
+            st.sample_pairs++;
+            pairs.emplace_back(up, ue);
+            added_pair = true;
+        }
+        // 2. Quasi-static gravity match (pins roll/pitch immediately even before rotating!)
+        if (w_prim_norm < 0.25 && a_prim_norm > 8.5 && a_prim_norm < 11.2 &&
+            a_ext_norm > 8.5 && a_ext_norm < 11.2) {
+            const math::Vec3d gp = a_prim.normalized();
+            const math::Vec3d ge = a_ext.normalized();
+            st.cross_cov = st.cross_cov + math::Mat3d::OuterProduct(gp, ge) * 0.5;
+            st.sample_pairs++;
+            pairs.emplace_back(gp, ge);
+            added_pair = true;
+        }
+        if (pairs.size() > 80) {
+            pairs.erase(pairs.begin(), pairs.begin() + (pairs.size() - 80));
+        }
+
+        if (added_pair && st.sample_pairs >= 8) {
+            st.R_primary_ext = solveHornRotationFromCrossCov(st.cross_cov);
+            double sum_ang_deg = 0.0;
+            for (const auto& pr : pairs) {
+                const math::Vec3d pred = st.R_primary_ext * pr.second;
+                const double cos_a = std::clamp(pr.first.dot(pred), -1.0, 1.0);
+                sum_ang_deg += std::acos(cos_a) * math::kRadToDeg;
+            }
+            st.residual_deg = pairs.empty() ? 180.0 : (sum_ang_deg / static_cast<double>(pairs.size()));
+            st.locked = (st.sample_pairs >= 12 && st.residual_deg <= 4.0);
+        }
+
+        if (st.locked) {
+            locked_count++;
+            // Gently fine-tune body orientation with the aligned high-grade external IMU's gyro delta
+            // (supplements Airy's MEMS gyro bias without ever overriding Airy's rigid deskewing!)
+            if (!using_mono_fallback_ && sweep_dt_sec > 0.005 && sweep_dt_sec < 0.25) {
+                const math::Vec3d w_ext_in_prim = st.R_primary_ext * w_ext;
+                const math::Vec3d w_diff = w_ext_in_prim - w_prim;
+                if (w_diff.norm() < 0.15) {
+                    const math::Vec3d d_corr = w_diff * (sweep_dt_sec * 0.15);
+                    if (d_corr.norm() < 0.01) {
+                        core::SlamState cur = core_engine_.getCurrentState();
+                        cur.T_world_body.so3 = cur.T_world_body.so3 * math::SO3d::exp(d_corr);
+                        cur.T_world_body.so3.normalize();
+                        core_engine_.applyPoseCorrection(cur.T_world_body);
+                    }
+                }
+            }
+        }
+    }
+    agnostic_status_.external_imus_locked = locked_count;
 }
 
 bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
@@ -1771,20 +2060,25 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
                                     out_body_frame, out_world_frame, out_metrics);
     }
 
-    // 3. Apply geodetic GPS / RTK factor — when multiple GNSS/RTK receivers are active,
-    // automatically pick the highest-accuracy fix (RTK_FIXED > RTK_FLOAT > DGPS > GPS_3D)
+    // 3. Online Gyro-Matched External IMU Auto-Alignment & Fine-Tuning (uINS-3 / IMX-5 alongside Airy/336L)
+    if (ok && !bundle.extra_imu_frames.empty() && !bundle.imu_measurements.empty()) {
+        const double sweep_dt = has_lidar
+            ? std::clamp(sync_bundle.lidar_frame.timestamp_end_sec - sync_bundle.lidar_frame.timestamp_start_sec, 0.01, 0.20)
+            : 0.05;
+        updateExternalImuFineTuning(bundle.imu_measurements, bundle.extra_imu_frames, sweep_dt);
+    }
+
+    // 4. True Multi-RTK Inverse-Variance Fusion + Multipath Cross-Check + Dual-Antenna Heading ($GPHDT)
     if (ok) {
-        const sensors::GnssRtkMeasurement* best_fix = nullptr;
-        auto consider = [&](const sensors::GnssRtkMeasurement& g) {
-            if (!g.valid) return;
-            if (!best_fix || g.horizontal_sigma_m < best_fix->horizontal_sigma_m) {
-                best_fix = &g;
-            }
-        };
-        if (bundle.gnss_fix.has_value()) consider(bundle.gnss_fix.value());
-        for (const auto& g : bundle.extra_gnss_fixes) consider(g);
-        if (best_fix) {
-            fuseGnssRtkMeasurement(*best_fix);
+        std::vector<const sensors::GnssRtkMeasurement*> all_fixes;
+        if (bundle.gnss_fix.has_value() && bundle.gnss_fix->valid) {
+            all_fixes.push_back(&bundle.gnss_fix.value());
+        }
+        for (const auto& g : bundle.extra_gnss_fixes) {
+            if (g.valid) all_fixes.push_back(&g);
+        }
+        if (!all_fixes.empty()) {
+            fuseMultiGnssRtkMeasurements(all_fixes);
         }
     }
     return ok;

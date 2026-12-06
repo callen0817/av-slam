@@ -382,7 +382,172 @@ int main() {
         CHECK((air4_engine.getCurrentState().T_world_body.t - math::Vec3d(0.75, 0.0, 0.0)).norm() < 0.01);
     }
 
-    std::printf("[PASS] Unified Sensor-Agnostic AV-SLAM Test (LiDAR+IMU+RTK, Depth-Only, Mono PnP, VIO-Depth, Standalone LiDAR-2, Dual-LiDAR 3D Lock, Late-IMU Gravity, %zu profiles)\n",
+    // 10. Multi-RTK Inverse-Variance Fusion + Multipath Outlier Rejection + Dual-Antenna $GPHDT + Ethernet Parser
+    {
+        // 10A: Verify clean-room NetworkInertialSenseReceiver ASCII parser ($PIMU NED->FLU, $GNGGA, $GPHDT)
+        sensors::NetworkInertialSenseReceiver rx;
+        int parsed_imu = 0;
+        int parsed_gga = 0;
+        int parsed_hdt = 0;
+        core::ImuMeasurement last_imu{};
+        double parsed_hdt_deg = -1.0;
+        rx.setCallbacks(
+            [&](const core::ImuMeasurement& m) {
+                last_imu = m;
+                parsed_imu++;
+            },
+            [&](const std::string&) {
+                parsed_gga++;
+            },
+            [&](double h_deg) {
+                parsed_hdt_deg = h_deg;
+                parsed_hdt++;
+            });
+        rx.processAsciiLine("$PIMU,10.500,0.10,-0.20,0.30,0.50,-0.25,-9.81*00", 1.0);
+        rx.processAsciiLine("$GPHDT,137.45,T*00", 1.0);
+        rx.processAsciiLine("$GNGGA,123519.00,3746.4940,N,12225.1640,W,4,14,0.6,12.40,M,-29.5,M,1.0,0000*00", 1.0);
+        CHECK(parsed_imu == 1);
+        CHECK(parsed_gga == 1);
+        CHECK(parsed_hdt == 1);
+        // NED -> FLU: +X=+N, +Y=-E, +Z=-D
+        CHECK(std::abs(last_imu.gyro_rads.x - 0.10) < 1e-6);
+        CHECK(std::abs(last_imu.gyro_rads.y - 0.20) < 1e-6);
+        CHECK(std::abs(last_imu.gyro_rads.z - (-0.30)) < 1e-6);
+        CHECK(std::abs(last_imu.accel_mps2.z - 9.81) < 1e-6);
+        CHECK(std::abs(parsed_hdt_deg - 137.45) < 1e-4);
+
+        // 10B: Fuse uINS-3 Dual RTK (2cm) + IMX-5 Dual RTK (2cm at 0.30m lever-arm) + multipath-spiked 3rd receiver (+4.5m)
+        slam::SensorAgnosticSlamEngine rtk_engine;
+        {
+            auto rig = sensors::GenericSensorRigConfig::presetRoboSenseAiry();
+            rig.T_imu_lidar = math::SE3d::Identity();
+            rtk_engine.setSensorRigConfig(rig);
+        }
+        for (int i = 0; i < 10; ++i) {
+            const double t_sec = i * 0.10;
+            const double x_gt = i * 0.05;
+            slam::UniversalSensorBundle b;
+            b.sequence_id = static_cast<uint64_t>(i + 1);
+            b.timestamp_sec = t_sec;
+            core::LidarFrame lf = makeRoomSweep(b.sequence_id, t_sec);
+            for (auto& pt : lf.points) {
+                pt.x -= x_gt;
+            }
+            b.lidar_frame = lf;
+            for (int k = 0; k < 20; ++k) {
+                core::ImuMeasurement m;
+                m.timestamp_sec = t_sec + k * 0.005;
+                m.gyro_rads = {0.0, 0.0, 0.0};
+                m.accel_mps2 = {0.0, 0.0, 9.80665};
+                b.imu_measurements.push_back(m);
+            }
+
+            // Receiver 1: uINS-3 Dual RTK Fixed + Dual-Antenna HDT heading
+            sensors::GnssRtkMeasurement g1;
+            g1.timestamp_sec = t_sec;
+            g1.source_id = "uins3_rtk";
+            g1.parent_rig_id = "primary";
+            g1.enu_position_m = {x_gt, 0.0, 0.0};
+            g1.horizontal_sigma_m = 0.02;
+            g1.vertical_sigma_m = 0.04;
+            g1.fix_quality = sensors::GnssFixQuality::RTK_FIXED;
+            g1.has_dual_antenna_heading = true;
+            g1.heading_deg = 90.0;
+            g1.heading_sigma_deg = 0.5;
+            g1.valid = true;
+            b.gnss_fix = g1;
+
+            // Receiver 2: IMX-5 Dual RTK Fixed mounted 30 cm left (+0.30m Y lever-arm)
+            sensors::GnssRtkMeasurement g2 = g1;
+            g2.source_id = "imx5_rtk";
+            g2.parent_rig_id = "lidar_2";
+            g2.enu_position_m = {x_gt, 0.30, 0.05};
+            g2.horizontal_sigma_m = 0.025;
+            b.extra_gnss_fixes.push_back(g2);
+
+            // Receiver 3: Degraded multipath GPS receiver jumping +4.5m on sweep >= 2 -> MUST be rejected!
+            sensors::GnssRtkMeasurement g3;
+            g3.timestamp_sec = t_sec;
+            g3.source_id = "multipath_gps";
+            g3.enu_position_m = {x_gt + (i >= 2 ? 4.5 : 0.0), (i >= 2 ? -3.0 : 0.0), 0.0};
+            g3.horizontal_sigma_m = 0.25;
+            g3.vertical_sigma_m = 0.50;
+            g3.fix_quality = sensors::GnssFixQuality::DGPS;
+            g3.valid = true;
+            b.extra_gnss_fixes.push_back(g3);
+
+            core::LidarFrame body, world;
+            slam::EstimatorMetrics met;
+            CHECK(rtk_engine.processUniversalBundle(b, body, world, met));
+        }
+        const auto rtk_st = rtk_engine.getAgnosticStatus();
+        CHECK(rtk_st.gnss_rtk_locked);
+        CHECK(rtk_st.dual_antenna_heading_locked);
+        CHECK(rtk_st.gnss_outliers_rejected >= 8);
+        CHECK(rtk_st.active_gnss_count == 3);
+        const double pos_err = (rtk_engine.getCurrentState().T_world_body.t - math::Vec3d(0.45, 0.0, 0.0)).norm();
+        CHECK(pos_err < 0.06);
+    }
+
+    // 11. Online Gyro-Matched External IMU Auto-Alignment (R_primary_ext via Horn 4x4 Jacobi)
+    {
+        slam::SensorAgnosticSlamEngine imu_engine;
+        // Arbitrary unknown 3D mounting rotation of standalone IMX-5 relative to Primary Airy IMU
+        const math::SO3d R_true_prim_ext =
+            math::SO3d::exp(math::Vec3d(0.0, 0.0, 115.0 * math::kDegToRad)) *
+            math::SO3d::exp(math::Vec3d(0.0, -22.0 * math::kDegToRad, 0.0)) *
+            math::SO3d::exp(math::Vec3d(35.0 * math::kDegToRad, 0.0, 0.0));
+        const math::SO3d R_ext_prim = R_true_prim_ext.inverse();
+
+        for (int i = 0; i < 20; ++i) {
+            const double t_sec = i * 0.10;
+            // Excite all 3 angular velocity axes smoothly (roll, pitch, yaw) so R_primary_ext is fully observable!
+            const math::Vec3d w_prim(
+                0.35 * std::sin(i * 0.45),
+                0.30 * std::cos(i * 0.35),
+                0.40 * std::sin(i * 0.25 + 0.5));
+            const math::Vec3d a_prim(0.0, 0.0, 9.80665);
+
+            slam::UniversalSensorBundle b;
+            b.sequence_id = static_cast<uint64_t>(i + 1);
+            b.timestamp_sec = t_sec;
+            b.lidar_frame = makeRoomSweep(b.sequence_id, t_sec);
+
+            slam::ExtrinsicImuInput ext_imu;
+            ext_imu.sensor_id = "imx5_imu";
+            ext_imu.parent_rig_id = "lidar_2";
+            for (int k = 0; k < 20; ++k) {
+                core::ImuMeasurement mp;
+                mp.timestamp_sec = t_sec + k * 0.005;
+                mp.gyro_rads = w_prim;
+                mp.accel_mps2 = a_prim;
+                b.imu_measurements.push_back(mp);
+
+                core::ImuMeasurement me;
+                me.timestamp_sec = mp.timestamp_sec;
+                me.gyro_rads = R_ext_prim * w_prim;
+                me.accel_mps2 = R_ext_prim * a_prim;
+                ext_imu.samples.push_back(me);
+            }
+            b.extra_imu_frames.push_back(std::move(ext_imu));
+
+            core::LidarFrame body, world;
+            slam::EstimatorMetrics met;
+            CHECK(imu_engine.processUniversalBundle(b, body, world, met));
+        }
+
+        const auto ext_statuses = imu_engine.getExternalImuStatuses();
+        auto it = ext_statuses.find("imx5_imu");
+        CHECK(it != ext_statuses.end());
+        CHECK(it->second.locked);
+        CHECK(it->second.residual_deg < 1.0);
+        const double rot_err_deg =
+            (R_true_prim_ext.inverse() * it->second.R_primary_ext).log().norm() * math::kRadToDeg;
+        CHECK(rot_err_deg < 1.5);
+        CHECK(imu_engine.getAgnosticStatus().external_imus_locked >= 1);
+    }
+
+    std::printf("[PASS] Unified Sensor-Agnostic AV-SLAM Test (LiDAR+IMU+RTK, Multi-RTK+Multipath+HDT, Gyro External-IMU Sync, Depth-Only, Mono PnP, VIO-Depth, Standalone LiDAR-2, Dual-LiDAR 3D Lock, %zu profiles)\n",
                 catalog.size());
     return 0;
 }

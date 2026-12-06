@@ -69,6 +69,11 @@ void AvSlamEngine::resetPose(const math::SE3d& new_T_world_body) {
     state_.status = core::TrackingStatus::TRACKING_LIO;
 }
 
+void AvSlamEngine::applyPoseCorrection(const math::SE3d& corrected_T_world_body) {
+    state_.T_world_body = corrected_T_world_body;
+    state_.T_world_body.so3.normalize();
+}
+
 void AvSlamEngine::reset() {
     state_ = core::SlamState{};
     state_.gravity_mps2 = {0.0, 0.0, -kGravityMag};
