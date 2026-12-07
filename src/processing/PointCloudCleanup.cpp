@@ -1084,5 +1084,145 @@ CleanupStats PointCloudCleanup::runPostScanPipeline(
         config);
 }
 
+// ============================================================================
+// ContinuousSubmapAccumulator — All-Sweep 5 mm Local Centroid + RGB Accumulator
+// ============================================================================
+namespace {
+
+inline uint64_t packLocalVoxelKey21(int64_t ix, int64_t iy, int64_t iz) {
+    constexpr int64_t kBias = (1LL << 20);
+    const uint64_t ux = static_cast<uint64_t>(ix + kBias) & 0x1FFFFFULL;
+    const uint64_t uy = static_cast<uint64_t>(iy + kBias) & 0x1FFFFFULL;
+    const uint64_t uz = static_cast<uint64_t>(iz + kBias) & 0x1FFFFFULL;
+    return (ux << 42) | (uy << 21) | uz;
+}
+
+}  // namespace
+
+ContinuousSubmapAccumulator::ContinuousSubmapAccumulator(double local_voxel_m, size_t max_points)
+    : voxel_m_(std::max(0.003, local_voxel_m)),
+      max_points_(std::max<size_t>(20000, max_points)) {}
+
+void ContinuousSubmapAccumulator::reset(double local_voxel_m, size_t max_points) {
+    voxel_m_ = std::max(0.003, local_voxel_m);
+    max_points_ = std::max<size_t>(20000, max_points);
+    has_anchor_ = false;
+    T_world_anchor_ = math::SE3d::Identity();
+    T_anchor_world_ = math::SE3d::Identity();
+    anchor_timestamp_sec_ = 0.0;
+    sweep_count_ = 0;
+    std::unordered_map<uint64_t, LocalCell>().swap(voxels_);
+}
+
+void ContinuousSubmapAccumulator::addSweep(const math::SE3d& T_world_cur,
+                                           double timestamp_sec,
+                                           const std::vector<core::LidarPointXYZIRT>& body_points) {
+    if (body_points.empty()) return;
+    if (!has_anchor_) {
+        has_anchor_ = true;
+        T_world_anchor_ = T_world_cur;
+        T_world_anchor_.so3.normalize();
+        T_anchor_world_ = T_world_anchor_.inverse();
+        anchor_timestamp_sec_ = timestamp_sec;
+        voxels_.reserve(std::min<size_t>(max_points_, body_points.size() * 2 + 1024));
+    }
+
+    const math::SE3d T_anchor_cur = T_anchor_world_ * T_world_cur;
+    const bool is_identity = (sweep_count_ == 0);
+    const double inv_v = 1.0 / voxel_m_;
+
+    for (const auto& pt : body_points) {
+        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) continue;
+        const math::Vec3d p = is_identity
+            ? math::Vec3d(pt.x, pt.y, pt.z)
+            : T_anchor_cur.transform(math::Vec3d(pt.x, pt.y, pt.z));
+
+        const int64_t ix = static_cast<int64_t>(std::floor(p.x * inv_v));
+        const int64_t iy = static_cast<int64_t>(std::floor(p.y * inv_v));
+        const int64_t iz = static_cast<int64_t>(std::floor(p.z * inv_v));
+        // Guard 21-bit signed coordinate range (+/- 5 km at 5 mm)
+        if (std::abs(ix) >= 1000000 || std::abs(iy) >= 1000000 || std::abs(iz) >= 1000000) continue;
+        const uint64_t key = packLocalVoxelKey21(ix, iy, iz);
+
+        auto it = voxels_.find(key);
+        if (it == voxels_.end()) {
+            if (voxels_.size() >= max_points_) continue;  // Still updates existing voxels' centroids & RGB!
+            LocalCell c;
+            c.sx = static_cast<float>(p.x);
+            c.sy = static_cast<float>(p.y);
+            c.sz = static_cast<float>(p.z);
+            c.sum_i = pt.intensity;
+            c.range_m = pt.range_m;
+            c.ring = pt.ring;
+            c.low_status = static_cast<uint8_t>(pt.status_flags & 0x03u);
+            c.count = 1u;
+            if (pt.colorized) {
+                const uint8_t q6 = static_cast<uint8_t>((pt.status_flags >> 2) & 0x3Fu);
+                const float w = 1.0f + static_cast<float>(q6) * 0.25f;
+                c.sum_wr = w * static_cast<float>(pt.r);
+                c.sum_wg = w * static_cast<float>(pt.g);
+                c.sum_wb = w * static_cast<float>(pt.b);
+                c.sum_w = w;
+                c.max_q6 = q6;
+            }
+            voxels_.emplace(key, c);
+        } else {
+            auto& c = it->second;
+            c.sx += static_cast<float>(p.x);
+            c.sy += static_cast<float>(p.y);
+            c.sz += static_cast<float>(p.z);
+            c.sum_i += pt.intensity;
+            if (pt.range_m > 0.0f && (c.range_m <= 0.0f || pt.range_m < c.range_m)) {
+                c.range_m = pt.range_m;
+            }
+            c.count++;
+            if (pt.colorized) {
+                const uint8_t q6 = static_cast<uint8_t>((pt.status_flags >> 2) & 0x3Fu);
+                const float w = 1.0f + static_cast<float>(q6) * 0.25f;
+                c.sum_wr += w * static_cast<float>(pt.r);
+                c.sum_wg += w * static_cast<float>(pt.g);
+                c.sum_wb += w * static_cast<float>(pt.b);
+                c.sum_w += w;
+                if (q6 > c.max_q6) c.max_q6 = q6;
+            }
+        }
+    }
+    sweep_count_++;
+}
+
+std::vector<core::LidarPointXYZIRT> ContinuousSubmapAccumulator::flushLocalPoints() {
+    std::vector<core::LidarPointXYZIRT> out;
+    out.reserve(voxels_.size());
+    for (const auto& kv : voxels_) {
+        const auto& c = kv.second;
+        if (c.count == 0) continue;
+        const double inv_c = 1.0 / static_cast<double>(c.count);
+        core::LidarPointXYZIRT pt;
+        pt.x = static_cast<double>(c.sx) * inv_c;
+        pt.y = static_cast<double>(c.sy) * inv_c;
+        pt.z = static_cast<double>(c.sz) * inv_c;
+        pt.intensity = static_cast<float>(static_cast<double>(c.sum_i) * inv_c);
+        pt.ring = c.ring;
+        pt.range_m = (c.range_m > 0.0f) ? c.range_m : static_cast<float>(std::sqrt(pt.x * pt.x + pt.y * pt.y + pt.z * pt.z));
+        pt.timestamp_sec = anchor_timestamp_sec_;
+        pt.status_flags = static_cast<uint8_t>(c.low_status | (c.max_q6 << 2));
+        if (c.sum_w > 0.0f) {
+            pt.r = static_cast<uint8_t>(std::clamp(std::round(c.sum_wr / c.sum_w), 0.0f, 255.0f));
+            pt.g = static_cast<uint8_t>(std::clamp(std::round(c.sum_wg / c.sum_w), 0.0f, 255.0f));
+            pt.b = static_cast<uint8_t>(std::clamp(std::round(c.sum_wb / c.sum_w), 0.0f, 255.0f));
+            pt.colorized = true;
+        } else {
+            const uint8_t shade = static_cast<uint8_t>(std::clamp(55.0f + pt.intensity * 0.55f, 45.0f, 195.0f));
+            pt.r = pt.g = pt.b = shade;
+            pt.colorized = false;
+        }
+        out.push_back(pt);
+    }
+    has_anchor_ = false;
+    sweep_count_ = 0;
+    std::unordered_map<uint64_t, LocalCell>().swap(voxels_);
+    return out;
+}
+
 }  // namespace processing
 }  // namespace avscan

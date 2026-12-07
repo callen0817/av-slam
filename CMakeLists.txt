@@ -35,12 +35,14 @@ set(AVSLAM_CORE_SOURCES
     src/slam/AvImuPreintegrator.cpp
     src/slam/AvSurfelMap.cpp
     src/slam/AvSlamEngine.cpp
+    src/slam/AvDenseMonoMvs.cpp
     src/slam/SensorAgnosticSlamEngine.cpp
     src/calibration/TargetlessCalibrator.cpp
     src/calibration/OnlineAutoCalibrator.cpp
     src/backend/ScanContext.cpp
     src/backend/GicpVerifier.cpp
     src/backend/PoseGraphOptimizer.cpp
+    src/backend/GlobalScanRefiner.cpp
     src/quality/QualityMonitor.cpp
     src/storage/ProjectStore.cpp
     src/export/PointCloudExporter.cpp

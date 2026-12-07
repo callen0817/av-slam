@@ -45,9 +45,16 @@ bool solveSpdCholesky(const std::vector<double>& A,
 }
 
 double computeEdgeRobustWeight(const PoseGraphFactor& f, double trans_err_m, double rot_err_rad) {
-    if (f.type != FactorType::LOOP_CLOSURE) return 1.0;
     const double metric_err = std::sqrt(trans_err_m * trans_err_m + (rot_err_rad * 2.0) * (rot_err_rad * 2.0));
-    const double huber_thresh = std::max(0.5, f.robust_huber_delta * 8.0);
+    if (f.type == FactorType::ODOMETRY) {
+        // Standard healthy odometry edges have robust_huber_delta >= 5.0 (rigid);
+        // suspect/softened IMU-glitch edges carry robust_huber_delta < 5.0 so they yield smoothly under loop closure!
+        if (f.robust_huber_delta >= 5.0) return 1.0;
+        const double thresh = std::max(0.15, f.robust_huber_delta);
+        if (metric_err <= thresh) return 1.0;
+        return thresh / metric_err;
+    }
+    const double huber_thresh = std::max(0.35, f.robust_huber_delta * 6.0);
     if (metric_err <= huber_thresh) return 1.0;
     return huber_thresh / metric_err;
 }
@@ -680,6 +687,39 @@ size_t PoseGraphOptimizer::numGlobalFactors() const {
         if (gf.active) c++;
     }
     return c;
+}
+
+bool PoseGraphOptimizer::updateOdometryFactor(uint64_t from_id,
+                                              uint64_t to_id,
+                                              const math::SE3d& new_T_from_to,
+                                              const std::array<double, 6>& new_info_diag,
+                                              double robust_huber_delta) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& f : factors_) {
+        if (f.type == FactorType::ODOMETRY && f.from_id == from_id && f.to_id == to_id) {
+            f.T_from_to_measured = new_T_from_to;
+            f.information_diag = new_info_diag;
+            f.robust_huber_delta = robust_huber_delta;
+            return true;
+        }
+    }
+    return false;
+}
+
+void PoseGraphOptimizer::repropagatePosesFromOdometry() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (submaps_.size() < 2) return;
+    for (const auto& f : factors_) {
+        if (!f.active || f.type != FactorType::ODOMETRY) continue;
+        auto it_from = id_to_index_.find(f.from_id);
+        auto it_to = id_to_index_.find(f.to_id);
+        if (it_from == id_to_index_.end() || it_to == id_to_index_.end()) continue;
+        if (it_to->second == it_from->second + 1) {
+            submaps_[it_to->second].T_world_keyframe =
+                submaps_[it_from->second].T_world_keyframe * f.T_from_to_measured;
+            submaps_[it_to->second].T_world_keyframe.so3.normalize();
+        }
+    }
 }
 
 void PoseGraphOptimizer::clear() {

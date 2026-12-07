@@ -1,4 +1,5 @@
 #include "avscan/slam/SensorAgnosticSlamEngine.hpp"
+#include "avscan/slam/AvDenseMonoMvs.hpp"
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -1217,8 +1218,37 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
             }
         }
 
-        // 2. Proprietary Multi-View Triangulation against best-parallax keyframe in rolling bank
-        //    (Run on every moved frame for dense non-LiDAR surface & feature reconstruction!)
+        // 2. Proprietary AV-SLAM Dense Multi-View Plane-Sweep Stereo + Multi-View Feature Triangulation
+        //    (100% clean-room C++17: produces thousands of full-color metric 3D points per keyframe!)
+        auto runDenseMvsAgainstBank = [&]() {
+            if (mono_keyframes_.empty()) return;
+            std::vector<MvsKeyframeView> neighbors;
+            neighbors.reserve(mono_keyframes_.size());
+            for (const auto& kf : mono_keyframes_) {
+                neighbors.push_back({&kf.rgb, kf.T_world_body});
+            }
+            MvsKeyframeView ref_view{&rgb, mono_state_.T_world_body};
+            DenseMonoMvsConfig mvs_cfg;
+            mvs_cfg.target_width = 160;
+            mvs_cfg.num_depth_planes = 28;
+            mvs_cfg.min_depth_m = 0.30;
+            mvs_cfg.max_depth_m = 6.50;
+            mvs_cfg.max_source_views = 3;
+            mvs_cfg.max_output_points = 12000;
+            std::vector<core::LidarPointXYZIRT> mvs_body;
+            if (AvDenseMonoMvs::reconstructDenseFrame(ref_view, neighbors, mvs_body, mvs_cfg)) {
+                out_body_frame.points.reserve(out_body_frame.points.size() + mvs_body.size());
+                out_world_frame.points.reserve(out_world_frame.points.size() + mvs_body.size());
+                for (const auto& pb : mvs_body) {
+                    out_body_frame.points.push_back(pb);
+                    core::LidarPointXYZIRT pw = pb;
+                    const math::Vec3d vw = mono_state_.T_world_body.transform(math::Vec3d(pb.x, pb.y, pb.z));
+                    pw.x = vw.x; pw.y = vw.y; pw.z = vw.z;
+                    out_world_frame.points.push_back(pw);
+                }
+            }
+        };
+
         bool need_kf = mono_keyframes_.empty();
         bool moved_enough = false;
         if (!need_kf) {
@@ -1226,7 +1256,10 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
             const double d_tr = (mono_state_.T_world_body.t - last_kf.T_world_body.t).norm();
             const double d_rot = (last_kf.T_world_body.so3.inverse() * mono_state_.T_world_body.so3).log().norm() * math::kRadToDeg;
             if (d_tr >= 0.04 || d_rot >= 3.0) moved_enough = true;
-            if (d_tr >= 0.12 || d_rot >= 10.0) need_kf = true;
+            if (d_tr >= 0.10 || d_rot >= 8.0) need_kf = true;
+        }
+        if (need_kf && !mono_keyframes_.empty()) {
+            runDenseMvsAgainstBank();
         }
         if (need_kf || moved_enough) {
             if (const MonoKeyframe* best_kf = findBestParallaxKeyframe(0.05, 2.00)) {
@@ -1524,11 +1557,36 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
                 if (d_tr >= 0.12 || d_rot >= 12.0) need_kf = true;
             }
             if (need_kf && pnp_ok) {
-                if (const MonoKeyframe* best_kf = findBestParallaxKeyframe(0.08, 1.50)) {
+                if (const MonoKeyframe* best_kf = findBestParallaxKeyframe(0.06, 2.00)) {
                     triangulateAgainstKeyframe(*best_kf, true);
                 }
+                if (!mono_keyframes_.empty()) {
+                    std::vector<MvsKeyframeView> neighbors;
+                    neighbors.reserve(mono_keyframes_.size());
+                    for (const auto& kf : mono_keyframes_) {
+                        neighbors.push_back({&kf.rgb, kf.T_world_body});
+                    }
+                    MvsKeyframeView ref_view{&rgb, mono_state_.T_world_body};
+                    DenseMonoMvsConfig mvs_cfg;
+                    mvs_cfg.target_width = 160;
+                    mvs_cfg.num_depth_planes = 28;
+                    mvs_cfg.max_source_views = 3;
+                    mvs_cfg.max_output_points = 10000;
+                    std::vector<core::LidarPointXYZIRT> mvs_body;
+                    if (AvDenseMonoMvs::reconstructDenseFrame(ref_view, neighbors, mvs_body, mvs_cfg)) {
+                        out_body_frame.points.reserve(out_body_frame.points.size() + mvs_body.size());
+                        out_world_frame.points.reserve(out_world_frame.points.size() + mvs_body.size());
+                        for (const auto& pb : mvs_body) {
+                            out_body_frame.points.push_back(pb);
+                            core::LidarPointXYZIRT pw = pb;
+                            const math::Vec3d vw = mono_state_.T_world_body.transform(math::Vec3d(pb.x, pb.y, pb.z));
+                            pw.x = vw.x; pw.y = vw.y; pw.z = vw.z;
+                            out_world_frame.points.push_back(pw);
+                        }
+                    }
+                }
                 mono_keyframes_.push_back({rgb, mono_state_.T_world_body, rgb.timestamp_sec});
-                if (mono_keyframes_.size() > 8) mono_keyframes_.erase(mono_keyframes_.begin());
+                if (mono_keyframes_.size() > 12) mono_keyframes_.erase(mono_keyframes_.begin());
             }
 
             // Re-bootstrap cleanly if all landmarks were lost (e.g. covered lens)
@@ -1548,7 +1606,7 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
     const double kf_trans = (mono_state_.T_world_body.t - last_mono_kf_pose_.t).norm();
     const double kf_rot_deg =
         (last_mono_kf_pose_.so3.inverse() * mono_state_.T_world_body.so3).log().norm() * math::kRadToDeg;
-    if (!out_body_frame.points.empty() && (!has_mono_kf_ || kf_trans >= 0.25 || kf_rot_deg >= 12.0)) {
+    if (!out_body_frame.points.empty() && (!has_mono_kf_ || kf_trans >= 0.18 || kf_rot_deg >= 10.0)) {
         out_metrics.keyframe_emitted = true;
         last_mono_kf_pose_ = mono_state_.T_world_body;
         has_mono_kf_ = true;

@@ -1,13 +1,14 @@
 #include "avscan/backend/GicpVerifier.hpp"
+#include "avscan/backend/GlobalScanRefiner.hpp"
 #include "avscan/backend/PoseGraphOptimizer.hpp"
 #include "avscan/backend/ScanContext.hpp"
 #include "avscan/calibration/OnlineAutoCalibrator.hpp"
 #include "avscan/core/DeviceMountProfile.hpp"
 #include "avscan/processing/PointCloudCleanup.hpp"
-#include "avscan/processing/PointCloudCleanup.hpp"
 #include "avscan/quality/QualityMonitor.hpp"
 #include "avscan/sensors/AiryDecoder.hpp"
 #include "avscan/sensors/AiryUdpReceiver.hpp"
+#include "avscan/slam/AvDenseMonoMvs.hpp"
 #include "avscan/slam/AvSlamEngine.hpp"
 #include "avscan/sync/TimeSynchronizer.hpp"
 
@@ -467,6 +468,215 @@ double percentile(std::vector<double>& vals, double p) {
     return vals[idx];
 }
 
+// Test 4: Proprietary Clean-Room AvDenseMonoMvs Multi-View Plane-Sweep Stereo
+bool testDenseMonoMvs() {
+    // Render 3 synthetic cameras viewing a textured architectural wall at exact world X = 2.50 m
+    constexpr int W = 320, H = 240;
+    constexpr double fx = 260.0, fy = 260.0, cx = 160.0, cy = 120.0;
+    auto renderWallView = [&](double cam_y, double cam_z, double ts) {
+        core::RgbFrame f;
+        f.timestamp_sec = ts;
+        f.intrinsics = {W, H, fx, fy, cx, cy, {0, 0, 0, 0, 0}};
+        f.gray_bytes.resize(static_cast<size_t>(W * H));
+        f.rgb_bytes.resize(static_cast<size_t>(W * H * 3));
+        for (int v = 0; v < H; ++v) {
+            const double rz = (cy - static_cast<double>(v)) / fy;
+            const double wz = cam_z + 2.50 * rz;
+            for (int u = 0; u < W; ++u) {
+                const double ry = (cx - static_cast<double>(u)) / fx;
+                const double wy = cam_y + 2.50 * ry;
+                // Rich multi-frequency non-repeating architectural texture (brick + wood grain + hash)
+                const double tex =
+                    0.5 + 0.25 * std::sin(wy * 13.7 + wz * 4.3) * std::cos(wz * 11.1 - wy * 3.1)
+                        + 0.20 * std::sin(wy * 29.3 - wz * 23.7 + 0.7 * wy * wz);
+                const uint8_t r = static_cast<uint8_t>(std::clamp(110.0 + 110.0 * tex, 20.0, 245.0));
+                const uint8_t g = static_cast<uint8_t>(std::clamp(95.0 + 95.0 * tex + 20.0 * std::cos(wy * 7.1), 20.0, 245.0));
+                const uint8_t b = static_cast<uint8_t>(std::clamp(80.0 + 85.0 * tex + 25.0 * std::sin(wz * 8.3), 20.0, 245.0));
+                const size_t idx = static_cast<size_t>(v * W + u);
+                f.rgb_bytes[idx * 3 + 0] = r;
+                f.rgb_bytes[idx * 3 + 1] = g;
+                f.rgb_bytes[idx * 3 + 2] = b;
+                f.gray_bytes[idx] = static_cast<uint8_t>((77u * r + 150u * g + 29u * b) >> 8);
+            }
+        }
+        return f;
+    };
+
+    core::RgbFrame f0 = renderWallView(0.00, 0.00, 1.0);
+    core::RgbFrame f1 = renderWallView(0.28, 0.02, 1.2);
+    core::RgbFrame f2 = renderWallView(-0.26, -0.02, 1.4);
+
+    slam::MvsKeyframeView ref{&f0, math::SE3d(math::SO3d(), math::Vec3d(0.0, 0.0, 0.0))};
+    std::vector<slam::MvsKeyframeView> neighbors{
+        {&f1, math::SE3d(math::SO3d(), math::Vec3d(0.0, 0.28, 0.02))},
+        {&f2, math::SE3d(math::SO3d(), math::Vec3d(0.0, -0.26, -0.02))}
+    };
+
+    slam::DenseMonoMvsConfig cfg;
+    cfg.target_width = 160;
+    cfg.num_depth_planes = 32;
+    slam::DenseMonoMvsStats stats;
+    std::vector<core::LidarPointXYZIRT> pts;
+    if (!slam::AvDenseMonoMvs::reconstructDenseFrame(ref, neighbors, pts, cfg, &stats) || pts.size() < 1500) {
+        std::printf("[FAIL] AvDenseMonoMvs produced too few points (%zu < 1500)\n", pts.size());
+        return false;
+    }
+
+    std::vector<double> depths;
+    depths.reserve(pts.size());
+    for (const auto& p : pts) depths.push_back(p.x);
+    const double med_depth = percentile(depths, 0.50);
+    const double err_m = std::abs(med_depth - 2.50);
+    if (err_m > 0.08) {
+        std::printf("[FAIL] AvDenseMonoMvs median depth %.3f m vs true 2.500 m (err=%.3f m)\n", med_depth, err_m);
+        return false;
+    }
+    std::printf("[PASS] Proprietary AvDenseMonoMvs (%zu dense colored pts, med_depth=%.3f m / true 2.500 m, %.1f ms)\n",
+                pts.size(), med_depth, stats.elapsed_ms);
+    return true;
+}
+
+// Test 5: ContinuousSubmapAccumulator (all-sweep 5 mm local accumulation between keyframes)
+bool testContinuousSubmapAccumulator() {
+    processing::ContinuousSubmapAccumulator acc(0.005, 100000);
+    // Simulate 8 consecutive 10 Hz sweeps while walking 0.0..0.35 m along +X, interleaving vertical ring heights
+    for (int s = 0; s < 8; ++s) {
+        const math::SE3d T_cur(math::SO3d(), math::Vec3d(static_cast<double>(s) * 0.05, 0.0, 0.0));
+        std::vector<core::LidarPointXYZIRT> sweep;
+        for (int iy = 0; iy < 30; ++iy) {
+            for (int iz = 0; iz < 10; ++iz) {
+                core::LidarPointXYZIRT p;
+                // World wall at X = 3.0 m, interleaved Z per sweep (0.01 m ring shift!)
+                p.x = 3.0 - T_cur.t.x;
+                p.y = -1.5 + iy * 0.10;
+                p.z = iz * 0.10 + s * 0.012;
+                p.intensity = 160.0f;
+                p.r = 210; p.g = 190; p.b = 160; p.colorized = true;
+                sweep.push_back(p);
+            }
+        }
+        acc.addSweep(T_cur, 10.0 + s * 0.1, sweep);
+    }
+    if (acc.sweepCount() != 8) {
+        std::printf("[FAIL] ContinuousSubmapAccumulator sweepCount=%zu (expected 8)\n", acc.sweepCount());
+        return false;
+    }
+    auto flushed = acc.flushLocalPoints();
+    // 8 sweeps x 300 distinct interleaved wall samples = 2400 points (vs 300 with old single-sweep keyframe!)
+    if (flushed.size() < 2000) {
+        std::printf("[FAIL] ContinuousSubmapAccumulator dropped interleaved sweeps (pts=%zu < 2000)\n", flushed.size());
+        return false;
+    }
+    for (const auto& p : flushed) {
+        if (std::abs(p.x - 3.0) > 0.01) {
+            std::printf("[FAIL] ContinuousSubmapAccumulator misaligned transformed sweep point x=%.4f\n", p.x);
+            return false;
+        }
+    }
+    std::printf("[PASS] ContinuousSubmapAccumulator (8 sweeps -> %zu interleaved 5 mm local points, wall x=3.000 m)\n",
+                flushed.size());
+    return true;
+}
+
+// Test 6: GlobalScanRefiner — Repairs localized +25 deg IMU Glitch & Closes Global Multi-Yaw Loop
+bool testGlobalScanRefinerImuGlitchAndLoop() {
+    // Build a rich asymmetric 3D room (walls + pillars + floor + ceiling) so ScanContext & GICP have unique geometry
+    std::vector<math::Vec3d> world_room;
+    auto addPlane = [&](math::Vec3d o, math::Vec3d u, math::Vec3d v, int nu, int nv) {
+        for (int a = 0; a <= nu; ++a) {
+            for (int b = 0; b <= nv; ++b) {
+                world_room.push_back(o + u * (static_cast<double>(a) / nu) + v * (static_cast<double>(b) / nv));
+            }
+        }
+    };
+    addPlane({-4, -4, 0}, {12, 0, 0}, {0, 12, 0}, 32, 32);    // Floor
+    addPlane({-4, -4, 3.0}, {12, 0, 0}, {0, 12, 0}, 28, 28);  // Ceiling
+    addPlane({-4, -4, 0}, {12, 0, 0}, {0, 0, 3.0}, 36, 12);   // South wall
+    addPlane({-4,  8, 0}, {12, 0, 0}, {0, 0, 3.0}, 36, 12);   // North wall
+    addPlane({-4, -4, 0}, {0, 12, 0}, {0, 0, 3.0}, 36, 12);   // West wall
+    addPlane({ 8, -4, 0}, {0, 12, 0}, {0, 0, 3.0}, 36, 12);   // East wall
+    // Asymmetric interior partition wall & column so orientation is 100% unique (no 90 deg ambiguity!)
+    addPlane({ 1.5, -1.0, 0}, {0, 4.5, 0}, {0, 0, 3.0}, 18, 12);
+    addPlane({ 4.0,  2.5, 0}, {2.5, 0, 0}, {0, 0, 3.0}, 12, 12);
+
+    // 18-keyframe closed square walk (0 -> 17 returns to KF 0!)
+    constexpr size_t N = 18;
+    std::vector<math::SE3d> true_poses(N);
+    for (size_t i = 0; i < N; ++i) {
+        const double ang = 2.0 * math::kPi * static_cast<double>(i) / static_cast<double>(N - 1);
+        const double x = 2.0 - 2.2 * std::cos(ang);
+        const double y = 2.0 - 2.2 * std::sin(ang);
+        const double yaw = ang + math::kPi * 0.5;
+        true_poses[i] = math::SE3d(math::SO3d::exp(math::Vec3d(0.0, 0.0, yaw)), math::Vec3d(x, y, 1.2));
+    }
+
+    // Generate clean local point clouds for each keyframe from true_poses
+    std::vector<std::vector<core::LidarPointXYZIRT>> local_clouds(N);
+    for (size_t i = 0; i < N; ++i) {
+        const math::SE3d T_inv = true_poses[i].inverse();
+        local_clouds[i].reserve(world_room.size());
+        for (const auto& pw : world_room) {
+            const math::Vec3d pb = T_inv.transform(pw);
+            const double r = pb.norm();
+            if (r < 0.3 || r > 12.0) continue;
+            core::LidarPointXYZIRT lp;
+            lp.x = pb.x; lp.y = pb.y; lp.z = pb.z;
+            lp.range_m = static_cast<float>(r);
+            local_clouds[i].push_back(lp);
+        }
+    }
+
+    // Inject severe synthetic IMU glitch at KF 8 -> KF 9 (+26 deg yaw twist + 0.45 m jump) + gradual drift!
+    // Result: KF 17 arrives > 2.5 m & > 26 deg drifted from KF 0 (way outside old 15 deg / 1.5 m live gate!).
+    std::vector<math::SE3d> drifted_poses(N);
+    drifted_poses[0] = true_poses[0];
+    for (size_t i = 1; i < N; ++i) {
+        math::SE3d dT_true = true_poses[i - 1].inverse() * true_poses[i];
+        math::SE3d err = math::SE3d(math::SO3d::exp(math::Vec3d(0.0, 0.0, 0.8 * math::kDegToRad)),
+                                    math::Vec3d(0.02, -0.01, 0.0));
+        if (i == 9) {
+            err = math::SE3d(math::SO3d::exp(math::Vec3d(0.0, 0.0, 26.0 * math::kDegToRad)),
+                             math::Vec3d(0.45, -0.30, 0.05));
+        }
+        drifted_poses[i] = drifted_poses[i - 1] * dT_true * err;
+    }
+    const double before_closure_err = (drifted_poses[N - 1].t - drifted_poses[0].t).norm();
+
+    backend::PoseGraphOptimizer pg;
+    for (size_t i = 0; i < N; ++i) {
+        core::KeyframeSubmap sm;
+        sm.keyframe_id = i + 1;
+        sm.timestamp_sec = 100.0 + static_cast<double>(i);
+        sm.T_world_keyframe = drifted_poses[i];
+        pg.addKeyframeSubmap(sm);
+    }
+
+    backend::GlobalRefinementConfig rcfg;
+    rcfg.min_loop_keyframe_gap = 12;
+    rcfg.min_loop_traveled_dist_m = 4.0;
+    auto rep = backend::GlobalScanRefiner::refinePoseGraph(
+        pg,
+        [&](size_t idx, core::KeyframeSubmap& out_sm) {
+            if (idx >= N) return false;
+            out_sm = pg.getSubmaps()[idx];
+            out_sm.local_points = local_clouds[idx];
+            return true;
+        },
+        rcfg);
+
+    const auto& refined = pg.getSubmaps();
+    const double after_closure_err = (refined[N - 1].T_world_keyframe.t - refined[0].T_world_keyframe.t).norm();
+    if (before_closure_err < 1.5 || after_closure_err > 0.25 ||
+        (rep.odometry_edges_repaired == 0 && rep.new_loops_added == 0)) {
+        std::printf("[FAIL] GlobalScanRefiner failed IMU-glitch repair (before=%.2f m, after=%.2f m, odom_repaired=%zu, loops=%zu)\n",
+                    before_closure_err, after_closure_err, rep.odometry_edges_repaired, rep.new_loops_added);
+        return false;
+    }
+    std::printf("[PASS] GlobalScanRefiner IMU Glitch & Loop Recovery (closure %.2f m -> %.3f m | odom_repaired=%zu, loops=+%zu, %.1f ms)\n",
+                before_closure_err, after_closure_err, rep.odometry_edges_repaired, rep.new_loops_added, rep.elapsed_ms);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -479,6 +689,15 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!testPointCloudCleanupPipeline()) {
+        return 1;
+    }
+    if (!testDenseMonoMvs()) {
+        return 1;
+    }
+    if (!testContinuousSubmapAccumulator()) {
+        return 1;
+    }
+    if (!testGlobalScanRefinerImuGlitchAndLoop()) {
         return 1;
     }
 

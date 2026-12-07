@@ -89,9 +89,20 @@ public:
         size_t downsample_stride = 1,
         double voxel_dedup_m = 0.0) const;
 
+    // Updates an existing sequential odometry factor (e.g., after offline GICP IMU-glitch repair)
+    bool updateOdometryFactor(uint64_t from_id,
+                              uint64_t to_id,
+                              const math::SE3d& new_T_from_to,
+                              const std::array<double, 6>& new_info_diag,
+                              double robust_huber_delta);
+
+    // Re-propagates submap world poses forward along sequential odometry factors from keyframe 0
+    void repropagatePosesFromOdometry();
+
     const std::vector<core::KeyframeSubmap>& getSubmaps() const { return submaps_; }
     std::vector<core::KeyframeSubmap>& getMutableSubmaps() { return submaps_; }
     const std::vector<PoseGraphFactor>& getFactors() const { return factors_; }
+    std::vector<PoseGraphFactor>& getMutableFactors() { return factors_; }
     const std::vector<UnaryGlobalFactor>& getGlobalFactors() const { return global_factors_; }
     size_t numLoopClosures() const;
     size_t numGlobalFactors() const;
