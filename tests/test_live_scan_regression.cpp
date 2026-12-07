@@ -677,6 +677,149 @@ bool testGlobalScanRefinerImuGlitchAndLoop() {
     return true;
 }
 
+bool isOrthonormalSe3(const math::SE3d& T) {
+    const math::Mat3d R = T.so3.unit_quaternion().toRotationMatrix();
+    const math::Mat3d RtR = R.transpose() * R;
+    const math::Mat3d I = math::Mat3d::Identity();
+    double max_err = 0.0;
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            max_err = std::max(max_err, std::abs(RtR(r, c) - I(r, c)));
+        }
+    }
+    return max_err < 1e-4;
+}
+
+bool testPlatformScopedHierarchicalCatalog() {
+    auto& reg = core::DeviceProfileRegistry::instance();
+
+    // 1. All 5 Universal AV ScanAR Hardware Rigs must be available globally
+    const auto rigs = reg.scanarRigProfiles();
+    if (rigs.size() != 5) {
+        std::printf("[FAIL] Expected 5 universal AV ScanAR rigs, got %zu\n", rigs.size());
+        return false;
+    }
+    const char* expected_rigs[5] = {
+        "scanar_mono_airy",
+        "scanar_m_mobile_airy",
+        "scanar_v4_airy_336l_usb",
+        "scanar_dual_rtk_uins3",
+        "scanar_stereo_dual_rtk_imx5"
+    };
+    for (const char* rid : expected_rigs) {
+        bool found = false;
+        for (const auto& r : rigs) {
+            if (r.profile_id == rid && r.is_scanar_rig) { found = true; break; }
+        }
+        if (!found) {
+            std::printf("[FAIL] Missing required universal AV ScanAR rig: %s\n", rid);
+            return false;
+        }
+    }
+
+    // 2. Strict per-platform isolation (each platform sees ONLY its own devices + the 5 universal ScanAR rigs)
+    auto checkPlatform = [&](core::DeviceTargetPlatform plat, const char* name) -> bool {
+        const auto list = reg.profilesForPlatform(plat);
+        size_t rig_cnt = 0;
+        size_t native_cnt = 0;
+        for (const auto& p : list) {
+            if (p.target_platform == core::DeviceTargetPlatform::UNIVERSAL_SCANAR_RIG) {
+                rig_cnt++;
+            } else if (p.target_platform == plat) {
+                native_cnt++;
+            } else {
+                std::printf("[FAIL] Cross-OS leak in %s catalog: %s\n", name, p.profile_id.c_str());
+                return false;
+            }
+        }
+        if (rig_cnt != 5 || native_cnt == 0) {
+            std::printf("[FAIL] Invalid counts in %s catalog: rigs=%zu native=%zu\n", name, rig_cnt, native_cnt);
+            return false;
+        }
+        return true;
+    };
+    if (!checkPlatform(core::DeviceTargetPlatform::IOS, "iOS")) return false;
+    if (!checkPlatform(core::DeviceTargetPlatform::ANDROID, "Android")) return false;
+    if (!checkPlatform(core::DeviceTargetPlatform::VISION_OS, "visionOS")) return false;
+    if (!checkPlatform(core::DeviceTargetPlatform::DESKTOP_GENERIC, "Desktop")) return false;
+
+    // Desktop should contain ONLY 1 generic computer profile + 5 ScanAR rigs (zero phone/tablet bloat!)
+    const auto desk_list = reg.profilesForPlatform(core::DeviceTargetPlatform::DESKTOP_GENERIC);
+    if (desk_list.size() != 6) {
+        std::printf("[FAIL] Desktop catalog expected 6 items (1 host + 5 ScanAR rigs), got %zu\n", desk_list.size());
+        return false;
+    }
+
+    // 3. Hierarchical families & series check for iOS and Android
+    const auto ios_fams = reg.familiesForPlatform(core::DeviceTargetPlatform::IOS, false);
+    if (ios_fams.size() != 2) {
+        std::printf("[FAIL] Expected 2 iOS families (iPad, iPhone), got %zu\n", ios_fams.size());
+        return false;
+    }
+    const auto iphone_series = reg.seriesForFamily(core::DeviceTargetPlatform::IOS, "iPhone");
+    const auto ipad_series = reg.seriesForFamily(core::DeviceTargetPlatform::IOS, "iPad");
+    if (iphone_series.size() < 4 || ipad_series.size() < 4) {
+        std::printf("[FAIL] Hierarchical iOS series too shallow (iPhone=%zu, iPad=%zu)\n",
+                    iphone_series.size(), ipad_series.size());
+        return false;
+    }
+    for (const auto& ser : iphone_series) {
+        if (reg.profilesForSeries(core::DeviceTargetPlatform::IOS, "iPhone", ser).empty()) {
+            std::printf("[FAIL] Empty iPhone series: %s\n", ser.c_str());
+            return false;
+        }
+    }
+    const auto and_fams = reg.familiesForPlatform(core::DeviceTargetPlatform::ANDROID, false);
+    if (and_fams.size() < 3) {
+        std::printf("[FAIL] Expected >=3 Android families, got %zu\n", and_fams.size());
+        return false;
+    }
+    for (const auto& fam : and_fams) {
+        auto sers = reg.seriesForFamily(core::DeviceTargetPlatform::ANDROID, fam);
+        if (sers.empty()) {
+            std::printf("[FAIL] Empty Android family: %s\n", fam.c_str());
+            return false;
+        }
+        for (const auto& ser : sers) {
+            if (reg.profilesForSeries(core::DeviceTargetPlatform::ANDROID, fam, ser).empty()) {
+                std::printf("[FAIL] Empty Android series: %s / %s\n", fam.c_str(), ser.c_str());
+                return false;
+            }
+        }
+    }
+
+    // 4. Audited Dual-RTK extrinsics validation (uINS-3 & IMX-5 from av-scanar)
+    const auto uins3 = reg.getProfile("scanar_dual_rtk_uins3");
+    const auto imx5 = reg.getProfile("scanar_stereo_dual_rtk_imx5");
+    if (!uins3.has_value() || !imx5.has_value()) {
+        std::printf("[FAIL] Dual-RTK ScanAR profiles missing\n");
+        return false;
+    }
+    if (!uins3->has_dual_rtk || uins3->rtk_imu_model != "uINS-3" || uins3->default_rtk_udp_port != 7790 ||
+        !uins3->rtk_extrinsics_verified || !isOrthonormalSe3(uins3->T_rtk_imu_lidar) ||
+        !isOrthonormalSe3(uins3->T_cam_rtk_imu) || !isOrthonormalSe3(uins3->T_cam_lidar)) {
+        std::printf("[FAIL] Invalid ScanAR Dual RTK (uINS-3) extrinsics or metadata\n");
+        return false;
+    }
+    if (!imx5->has_dual_rtk || !imx5->has_stereo_depth || imx5->rtk_imu_model != "IMX-5" ||
+        imx5->default_rtk_udp_port != 7791 || !imx5->rtk_extrinsics_verified ||
+        std::abs(imx5->stereo_baseline_m - 0.0952793) > 1e-5 ||
+        !isOrthonormalSe3(imx5->T_rtk_imu_lidar) || !isOrthonormalSe3(imx5->T_cam_rtk_imu) ||
+        !isOrthonormalSe3(imx5->T_cam_lidar) ||
+        std::abs(imx5->T_rtk_imu_lidar.t.x - (-0.244118)) > 1e-5 ||
+        std::abs(imx5->T_cam_rtk_imu.t.x - (-0.05527)) > 1e-5 ||
+        std::abs(imx5->T_cam_lidar.t.x - 0.067244) > 1e-5) {
+        std::printf("[FAIL] Invalid ScanAR Stereo Dual RTK (IMX-5) extrinsics or metadata\n");
+        return false;
+    }
+
+    std::printf("[PASS] Platform-Scoped Hierarchical Catalog & Audited ScanAR Dual RTK Extrinsics (5 rigs | iOS=%zu | Android=%zu | Desktop=%zu)\n",
+                reg.profilesForPlatform(core::DeviceTargetPlatform::IOS).size(),
+                reg.profilesForPlatform(core::DeviceTargetPlatform::ANDROID).size(),
+                desk_list.size());
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -698,6 +841,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!testGlobalScanRefinerImuGlitchAndLoop()) {
+        return 1;
+    }
+    if (!testPlatformScopedHierarchicalCatalog()) {
         return 1;
     }
 
