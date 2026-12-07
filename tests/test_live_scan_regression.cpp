@@ -48,6 +48,24 @@ bool testColorizationDepthOcclusionAndBilinear() {
     cfg.front_end_filters.enable_flying_pixel_filter = false;  // Keep synthetic single-point background occlusion probe intact
     slam::AvSlamEngine engine(cfg);
 
+    // Regression guard (2026-12-06 JW_Peru LiDAR-2 drift fix):
+    // Calling setFactoryCalibration with an unreceived DIFOP (valid == false) MUST NEVER overwrite
+    // Airy's real 180-deg T_imu_lidar with Identity()!
+    {
+        core::AiryFactoryCalibration uninit_fcal;
+        if (uninit_fcal.T_imu_lidar.so3.R(2, 2) > -0.95) {
+            std::printf("[FAIL] Default AiryFactoryCalibration must initialize with Airy 180-deg T_imu_lidar, not Identity!\n");
+            return false;
+        }
+        uninit_fcal.valid = false;
+        uninit_fcal.T_imu_lidar = math::SE3d::Identity();
+        engine.setFactoryCalibration(uninit_fcal);
+        if (engine.sensorRigConfig().T_imu_lidar.so3.R(2, 2) > -0.95) {
+            std::printf("[FAIL] setFactoryCalibration(valid=false) overwrote Airy T_imu_lidar with Identity!\n");
+            return false;
+        }
+    }
+
     core::AiryFactoryCalibration fcal;
     fcal.valid = true;
     fcal.T_imu_lidar = math::SE3d::Identity();

@@ -86,7 +86,12 @@ struct RgbFrame {
 
 struct AiryFactoryCalibration {
     bool valid{false};
-    math::SE3d T_imu_lidar{math::SE3d::Identity()};  // P_imu = R * P_lidar + t
+    // Default to official RoboSense Airy nominal T_imu_lidar (NEVER Identity!) so even before the first
+    // DIFOP packet arrives, both LIO and RGB calibration use Airy's true 180-deg IMU-to-LiDAR orientation.
+    math::SE3d T_imu_lidar{
+        math::SE3d(math::Quatd(0.711454, -0.702718, 0.001879, 0.004094).normalized(),
+                   math::Vec3d(0.00425, 0.00418, -0.00446)).inverse()
+    };  // P_imu = R * P_lidar + t
     std::array<double, 96> vertical_angles_deg{};
     std::array<double, 96> horizontal_angles_deg{};
     std::string mainboard_firmware{};

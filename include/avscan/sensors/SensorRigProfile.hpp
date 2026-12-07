@@ -58,11 +58,15 @@ struct GenericSensorRigConfig {
 
     SensorNoiseModel noise{};
 
-    // Seamless adapter from existing RoboSense Airy DIFOP factory calibration
+    // Seamless adapter from existing RoboSense Airy DIFOP factory calibration.
+    // CRITICAL: Only overwrite presetRoboSenseAiry()'s real 180-deg T_imu_lidar when DIFOP actually arrived (airy.valid)!
+    // Overwriting with an uninitialized SE3d::Identity() flips LiDAR 180 deg against Airy's 200Hz IMU and causes rapid pitch tumble/Z drift.
     static GenericSensorRigConfig fromAiryFactoryCalibration(const core::AiryFactoryCalibration& airy) {
         GenericSensorRigConfig cfg = presetRoboSenseAiry();
-        cfg.T_imu_lidar = airy.T_imu_lidar;
-        if (!airy.mac_address.empty()) {
+        if (airy.valid) {
+            cfg.T_imu_lidar = airy.T_imu_lidar;
+        }
+        if (!airy.mac_address.empty() && airy.mac_address != "00:00:00:00:00:00") {
             cfg.rig_id = "robosense_airy_" + airy.mac_address;
         }
         return cfg;
