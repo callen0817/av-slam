@@ -192,10 +192,10 @@ std::vector<TrackedFeature> trackSparseFeaturesLK(const core::RgbFrame& prev_rgb
     auto pyr1 = build3LevelPyramid(g1, w, h);
     if (pyr0.empty() || pyr1.empty()) return tracked;
 
-    const int cols = 12;
-    const int rows = 9;
-    const int cell_w = std::max(10, (w - 16) / cols);
-    const int cell_h = std::max(10, (h - 16) / rows);
+    const int cols = 20;
+    const int rows = 15;
+    const int cell_w = std::max(8, (w - 16) / cols);
+    const int cell_h = std::max(8, (h - 16) / rows);
 
     struct Seed { double u, v, score; };
     std::vector<Seed> seeds;
@@ -207,10 +207,10 @@ std::vector<TrackedFeature> trackSparseFeaturesLK(const core::RgbFrame& prev_rgb
             int y0 = 8 + r * cell_h;
             int x1 = std::min(w - 8, x0 + cell_w);
             int y1 = std::min(h - 8, y0 + cell_h);
-            double best_score = 120.0;
+            double best_score = 60.0;
             int bx = -1, by = -1;
-            for (int y = y0; y < y1; y += 3) {
-                for (int x = x0; x < x1; x += 3) {
+            for (int y = y0; y < y1; y += 2) {
+                for (int x = x0; x < x1; x += 2) {
                     // 3x3 Shi-Tomasi minimum eigenvalue corner score (rejects 1D aperture-ambiguous edges!)
                     double sxx = 0.0, sxy = 0.0, syy = 0.0;
                     for (int dy = -1; dy <= 1; ++dy) {
@@ -1218,24 +1218,24 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
         }
 
         // 2. Proprietary Multi-View Triangulation against best-parallax keyframe in rolling bank
-        //    (Run on keyframes or every 3rd frame when moved, keeping mobile CPU usage tiny!)
+        //    (Run on every moved frame for dense non-LiDAR surface & feature reconstruction!)
         bool need_kf = mono_keyframes_.empty();
         bool moved_enough = false;
         if (!need_kf) {
             const auto& last_kf = mono_keyframes_.back();
             const double d_tr = (mono_state_.T_world_body.t - last_kf.T_world_body.t).norm();
             const double d_rot = (last_kf.T_world_body.so3.inverse() * mono_state_.T_world_body.so3).log().norm() * math::kRadToDeg;
-            if (d_tr >= 0.05 || d_rot >= 4.0) moved_enough = true;
+            if (d_tr >= 0.04 || d_rot >= 3.0) moved_enough = true;
             if (d_tr >= 0.12 || d_rot >= 10.0) need_kf = true;
         }
-        if (need_kf || (moved_enough && (agnostic_status_.monocular_frames_tracked % 3 == 0))) {
-            if (const MonoKeyframe* best_kf = findBestParallaxKeyframe(0.08, 1.50)) {
+        if (need_kf || moved_enough) {
+            if (const MonoKeyframe* best_kf = findBestParallaxKeyframe(0.05, 2.00)) {
                 triangulateAgainstKeyframe(*best_kf, false);
             }
         }
         if (need_kf) {
             mono_keyframes_.push_back({rgb, mono_state_.T_world_body, rgb.timestamp_sec});
-            if (mono_keyframes_.size() > 8) mono_keyframes_.erase(mono_keyframes_.begin());
+            if (mono_keyframes_.size() > 12) mono_keyframes_.erase(mono_keyframes_.begin());
         }
 
         out_metrics.visual_update_applied = true;

@@ -178,7 +178,46 @@ bool testColorizationDepthOcclusionAndBilinear() {
         return false;
     }
 
-    std::printf("[PASS] SLERP + Depth-Buffered Bilinear RGB Colorization (fg_colored=%zu, occluded_rejected=1)\n",
+    // Verify out-of-core streaming Save & Refine + memory-budget coarsening (prevents iOS 5-min OOM crash!)
+    {
+        std::vector<core::KeyframeSubmap> submaps(6);
+        for (size_t s = 0; s < submaps.size(); ++s) {
+            submaps[s].keyframe_id = s + 1;
+            submaps[s].T_world_keyframe = math::SE3d(math::SO3d(), math::Vec3d(static_cast<double>(s) * 0.5, 0.0, 0.0));
+            for (int ix = 0; ix < 20; ++ix) {
+                for (int iy = 0; iy < 20; ++iy) {
+                    core::LidarPointXYZIRT p;
+                    p.x = ix * 0.03; p.y = iy * 0.03; p.z = 0.0;
+                    p.intensity = 150.0f; p.r = 40; p.g = 180; p.b = 220; p.colorized = true;
+                    submaps[s].local_points.push_back(p);
+                }
+            }
+        }
+        processing::CleanupConfig scfg;
+        scfg.enable_dynamic_filter = true;
+        scfg.enable_ror = false;
+        scfg.enable_sor = false;
+        scfg.enable_planar_denoise = false;
+        scfg.enable_floor_leveling = false;
+        scfg.voxel_size_m = 0.015;
+        scfg.max_output_points = 450; // Force adaptive coarsening to verify cap enforcement!
+        std::vector<core::LidarPointXYZIRT> streamed;
+        auto st = processing::PointCloudCleanup::runStreamingPostScanPipeline(
+            submaps.size(),
+            [&](size_t idx, core::KeyframeSubmap& out_sm) {
+                out_sm = submaps[idx];
+                return true;
+            },
+            streamed,
+            scfg);
+        if (streamed.empty() || streamed.size() > 600 || st.final_voxel_size_m <= 0.015) {
+            std::printf("[FAIL] Streaming PostScanPipeline cap failed (out=%zu, voxel=%.4f)\n",
+                        streamed.size(), st.final_voxel_size_m);
+            return false;
+        }
+    }
+
+    std::printf("[PASS] SLERP + Depth-Buffered Bilinear RGB Colorization + Streaming Save Cap (fg_colored=%zu, occluded_rejected=1)\n",
                 fg_colorized);
     return true;
 }

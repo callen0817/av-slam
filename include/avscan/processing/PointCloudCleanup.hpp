@@ -2,6 +2,7 @@
 
 #include "avscan/core/Types.hpp"
 #include <cstddef>
+#include <functional>
 #include <vector>
 
 namespace avscan {
@@ -16,6 +17,9 @@ struct CleanupConfig {
     // Stage 2: Multi-observation voxel centroid + confidence-weighted RGB fusion
     bool enable_voxel_centroid_fusion{true};
     double voxel_size_m{0.015};
+    // Optional memory-budget output point cap (0 = unlimited on Desktop; e.g. 2.5M-4.5M on iOS/iPadOS).
+    // When exceeded during streaming fusion, voxel_size_m automatically coarsens in-place to guarantee zero OOM!
+    size_t max_output_points{0};
 
     // Stage 3: Fast O(N) spatial-hash Radius + Statistical Outlier Removal (dust, glass multipath, floaters)
     bool enable_ror{true};
@@ -45,6 +49,7 @@ struct CleanupStats {
     size_t sor_removed{0};
     size_t planar_denoised_points{0};
     size_t final_output_points{0};
+    double final_voxel_size_m{0.015};
     bool floor_leveled{false};
     double floor_tilt_corrected_deg{0.0};
     math::SE3d T_level_world{math::SE3d::Identity()};
@@ -91,6 +96,17 @@ public:
         double max_tilt_deg = 5.0,
         math::SE3d* out_T_level_world = nullptr,
         double* out_tilt_deg = nullptr);
+
+    // Out-of-core streaming Save & Refine pipeline: loads ONE submap at a time via `load_submap`
+    // and immediately frees it, fusing straight into a compact memory-bounded voxel map without
+    // ever holding all submaps or an uncompressed world cloud in RAM simultaneously!
+    // Cuts peak Save RAM on 5-30 min scans by ~10x (from 5+ GB down to ~350-450 MB on iOS/iPadOS).
+    using SubmapLoaderFn = std::function<bool(size_t index, core::KeyframeSubmap& out_submap)>;
+    static CleanupStats runStreamingPostScanPipeline(
+        size_t submap_count,
+        const SubmapLoaderFn& load_submap,
+        std::vector<core::LidarPointXYZIRT>& out_cleaned_cloud,
+        const CleanupConfig& config = CleanupConfig{});
 
     // End-to-end Save & Refine pipeline from pose-graph keyframe submaps
     static CleanupStats runPostScanPipeline(

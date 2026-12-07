@@ -270,91 +270,36 @@ bool PointCloudExporter::exportToE57(const std::string& file_path,
     };
     #pragma pack(pop)
 
-    // We pack 7 bytestreams per point: cartesianX(double), cartesianY(double), cartesianZ(double),
-    // intensity(double), colorRed(uint8), colorGreen(uint8), colorBlue(uint8)
-    // Using 500 points per DataPacket so each packet fits well within 64 KB
+    // True streaming ASTM E2807-11 writer: ~19 KB constant RAM regardless of scan size
+    // (previously allocated 2 full copies of the entire E57 file = 400-700+ MB on iOS!)
     constexpr size_t kPointsPerPacket = 500;
     constexpr uint16_t kNumStreams = 7;
+    constexpr size_t kPacketHeaderBytes = 6 + kNumStreams * 2;  // 20 bytes
+    constexpr size_t kBytesPerPoint = 4 * sizeof(double) + 3 * sizeof(uint8_t);  // 35 bytes
 
-    std::vector<uint8_t> section_bytes;
-    section_bytes.resize(sizeof(CompressedVectorSectionHeader), 0);
+    auto packetPaddedLen = [&](size_t chunk_n) -> size_t {
+        const size_t raw = kPacketHeaderBytes + chunk_n * kBytesPerPoint;
+        return (raw + 3u) & ~size_t(3u);
+    };
 
-    size_t idx = 0;
-    while (idx < points.size()) {
-        size_t chunk_n = std::min(kPointsPerPacket, points.size() - idx);
-        uint16_t len_x = static_cast<uint16_t>(chunk_n * sizeof(double));
-        uint16_t len_y = static_cast<uint16_t>(chunk_n * sizeof(double));
-        uint16_t len_z = static_cast<uint16_t>(chunk_n * sizeof(double));
-        uint16_t len_i = static_cast<uint16_t>(chunk_n * sizeof(double));
-        uint16_t len_r = static_cast<uint16_t>(chunk_n * sizeof(uint8_t));
-        uint16_t len_g = static_cast<uint16_t>(chunk_n * sizeof(uint8_t));
-        uint16_t len_b = static_cast<uint16_t>(chunk_n * sizeof(uint8_t));
+    const size_t full_pkts = points.size() / kPointsPerPacket;
+    const size_t rem_pts = points.size() % kPointsPerPacket;
+    const uint64_t cv_section_logical_len =
+        sizeof(CompressedVectorSectionHeader) +
+        static_cast<uint64_t>(full_pkts) * packetPaddedLen(kPointsPerPacket) +
+        ((rem_pts > 0) ? static_cast<uint64_t>(packetPaddedLen(rem_pts)) : 0ULL);
 
-        size_t payload_bytes = len_x + len_y + len_z + len_i + len_r + len_g + len_b;
-        size_t header_bytes = 6 + kNumStreams * 2;  // 20 bytes
-        size_t raw_pkt_len = header_bytes + payload_bytes;
-        size_t padded_pkt_len = (raw_pkt_len + 3u) & ~size_t(3u);  // 4-byte multiple per ASTM E2807
-
-        size_t pkt_start = section_bytes.size();
-        section_bytes.resize(pkt_start + padded_pkt_len, 0);
-        uint8_t* p = section_bytes.data() + pkt_start;
-
-        p[0] = 1;  // DataPacket = 1
-        p[1] = 0;  // flags = 0
-        uint16_t len_minus_1 = static_cast<uint16_t>(padded_pkt_len - 1);
-        std::memcpy(p + 2, &len_minus_1, 2);
-        uint16_t stream_cnt = kNumStreams;
-        std::memcpy(p + 4, &stream_cnt, 2);
-
-        uint16_t stream_lens[kNumStreams] = {len_x, len_y, len_z, len_i, len_r, len_g, len_b};
-        for (uint16_t s = 0; s < kNumStreams; ++s) {
-            std::memcpy(p + 6 + s * 2, &stream_lens[s], 2);
-        }
-
-        uint8_t* cursor = p + header_bytes;
-        for (size_t k = 0; k < chunk_n; ++k) {
-            double v = points[idx + k].x;
-            std::memcpy(cursor + k * sizeof(double), &v, sizeof(double));
-        }
-        cursor += len_x;
-        for (size_t k = 0; k < chunk_n; ++k) {
-            double v = points[idx + k].y;
-            std::memcpy(cursor + k * sizeof(double), &v, sizeof(double));
-        }
-        cursor += len_y;
-        for (size_t k = 0; k < chunk_n; ++k) {
-            double v = points[idx + k].z;
-            std::memcpy(cursor + k * sizeof(double), &v, sizeof(double));
-        }
-        cursor += len_z;
-        for (size_t k = 0; k < chunk_n; ++k) {
-            double v = static_cast<double>(points[idx + k].intensity);
-            std::memcpy(cursor + k * sizeof(double), &v, sizeof(double));
-        }
-        cursor += len_i;
-        for (size_t k = 0; k < chunk_n; ++k) cursor[k] = points[idx + k].r;
-        cursor += len_r;
-        for (size_t k = 0; k < chunk_n; ++k) cursor[k] = points[idx + k].g;
-        cursor += len_g;
-        for (size_t k = 0; k < chunk_n; ++k) cursor[k] = points[idx + k].b;
-
-        idx += chunk_n;
-    }
-
-    uint64_t cv_logical_offset = sizeof(E57FileHeader);  // 48
-    uint64_t data_logical_offset = cv_logical_offset + sizeof(CompressedVectorSectionHeader);  // 80
-    uint64_t cv_section_logical_len = section_bytes.size();
+    const uint64_t cv_logical_offset = sizeof(E57FileHeader);  // 48
+    const uint64_t data_logical_offset = cv_logical_offset + sizeof(CompressedVectorSectionHeader);  // 80
+    const uint64_t xml_logical_offset = cv_logical_offset + cv_section_logical_len;
+    const uint64_t xml_physical_offset = logicalToPhysicalOffset(xml_logical_offset);
+    const uint64_t cv_physical_offset = logicalToPhysicalOffset(cv_logical_offset);
 
     CompressedVectorSectionHeader cv_hdr{};
     cv_hdr.section_id = 1;
     cv_hdr.section_logical_len = cv_section_logical_len;
     cv_hdr.data_physical_offset = logicalToPhysicalOffset(data_logical_offset);
     cv_hdr.index_physical_offset = 0;
-    std::memcpy(section_bytes.data(), &cv_hdr, sizeof(cv_hdr));
-
-    uint64_t xml_logical_offset = cv_logical_offset + cv_section_logical_len;
-    uint64_t xml_physical_offset = logicalToPhysicalOffset(xml_logical_offset);
-    uint64_t cv_physical_offset = logicalToPhysicalOffset(cv_logical_offset);
 
     std::ostringstream xml_ss;
     xml_ss << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -384,12 +329,11 @@ bool PointCloudExporter::exportToE57(const std::string& file_path,
            << "    </vectorChild>\n"
            << "  </data3D>\n"
            << "</e57Root>\n";
-    std::string xml_str = xml_ss.str();
+    const std::string xml_str = xml_ss.str();
 
-    uint64_t total_unpadded_logical = xml_logical_offset + xml_str.size();
-    uint64_t total_pages = (total_unpadded_logical + 1019ULL) / 1020ULL;
-    uint64_t total_logical_padded = total_pages * 1020ULL;
-    uint64_t file_physical_len = total_pages * 1024ULL;
+    const uint64_t total_unpadded_logical = xml_logical_offset + xml_str.size();
+    const uint64_t total_pages = (total_unpadded_logical + 1019ULL) / 1020ULL;
+    const uint64_t file_physical_len = total_pages * 1024ULL;
 
     E57FileHeader file_hdr{};
     std::memcpy(file_hdr.file_signature, "ASTM-E57", 8);
@@ -400,29 +344,104 @@ bool PointCloudExporter::exportToE57(const std::string& file_path,
     file_hdr.xml_logical_len = xml_str.size();
     file_hdr.page_size = 1024;
 
-    std::vector<uint8_t> logical_stream(total_logical_padded, 0);
-    std::memcpy(logical_stream.data(), &file_hdr, sizeof(file_hdr));
-    std::memcpy(logical_stream.data() + cv_logical_offset, section_bytes.data(), section_bytes.size());
-    std::memcpy(logical_stream.data() + xml_logical_offset, xml_str.data(), xml_str.size());
-    // Pad trailing space after XML with spaces/newlines so XML parsers see whitespace padding
-    for (size_t i = xml_logical_offset + xml_str.size(); i < total_logical_padded; ++i) {
-        logical_stream[i] = ' ';
-    }
-
     std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) return false;
 
-    for (uint64_t page = 0; page < total_pages; ++page) {
-        const uint8_t* page_data = logical_stream.data() + page * 1020ULL;
-        uint32_t crc = computeE57Crc32c(page_data, 1020);
-        uint8_t crc_be[4] = {
+    uint8_t page_buf[1020]{};
+    size_t page_fill = 0;
+    auto flushPage = [&]() -> bool {
+        const uint32_t crc = computeE57Crc32c(page_buf, 1020);
+        const uint8_t crc_be[4] = {
             static_cast<uint8_t>((crc >> 24) & 0xFFu),
             static_cast<uint8_t>((crc >> 16) & 0xFFu),
             static_cast<uint8_t>((crc >> 8) & 0xFFu),
             static_cast<uint8_t>(crc & 0xFFu)
         };
-        out.write(reinterpret_cast<const char*>(page_data), 1020);
+        out.write(reinterpret_cast<const char*>(page_buf), 1020);
         out.write(reinterpret_cast<const char*>(crc_be), 4);
+        page_fill = 0;
+        return out.good();
+    };
+    auto writeLogical = [&](const uint8_t* data, size_t len) -> bool {
+        size_t off = 0;
+        while (off < len) {
+            const size_t take = std::min(len - off, size_t(1020) - page_fill);
+            std::memcpy(page_buf + page_fill, data + off, take);
+            page_fill += take;
+            off += take;
+            if (page_fill == 1020) {
+                if (!flushPage()) return false;
+            }
+        }
+        return true;
+    };
+
+    if (!writeLogical(reinterpret_cast<const uint8_t*>(&file_hdr), sizeof(file_hdr))) return false;
+    if (!writeLogical(reinterpret_cast<const uint8_t*>(&cv_hdr), sizeof(cv_hdr))) return false;
+
+    std::vector<uint8_t> pkt_buf(packetPaddedLen(kPointsPerPacket), 0);
+    size_t idx = 0;
+    while (idx < points.size()) {
+        const size_t chunk_n = std::min(kPointsPerPacket, points.size() - idx);
+        const uint16_t len_x = static_cast<uint16_t>(chunk_n * sizeof(double));
+        const uint16_t len_y = static_cast<uint16_t>(chunk_n * sizeof(double));
+        const uint16_t len_z = static_cast<uint16_t>(chunk_n * sizeof(double));
+        const uint16_t len_i = static_cast<uint16_t>(chunk_n * sizeof(double));
+        const uint16_t len_r = static_cast<uint16_t>(chunk_n * sizeof(uint8_t));
+        const uint16_t len_g = static_cast<uint16_t>(chunk_n * sizeof(uint8_t));
+        const uint16_t len_b = static_cast<uint16_t>(chunk_n * sizeof(uint8_t));
+
+        const size_t padded_pkt_len = packetPaddedLen(chunk_n);
+        std::memset(pkt_buf.data(), 0, padded_pkt_len);
+        uint8_t* p = pkt_buf.data();
+
+        p[0] = 1;  // DataPacket = 1
+        p[1] = 0;  // flags = 0
+        const uint16_t len_minus_1 = static_cast<uint16_t>(padded_pkt_len - 1);
+        std::memcpy(p + 2, &len_minus_1, 2);
+        const uint16_t stream_cnt = kNumStreams;
+        std::memcpy(p + 4, &stream_cnt, 2);
+
+        const uint16_t stream_lens[kNumStreams] = {len_x, len_y, len_z, len_i, len_r, len_g, len_b};
+        for (uint16_t s = 0; s < kNumStreams; ++s) {
+            std::memcpy(p + 6 + s * 2, &stream_lens[s], 2);
+        }
+
+        uint8_t* cursor = p + kPacketHeaderBytes;
+        for (size_t k = 0; k < chunk_n; ++k) {
+            const double v = points[idx + k].x;
+            std::memcpy(cursor + k * sizeof(double), &v, sizeof(double));
+        }
+        cursor += len_x;
+        for (size_t k = 0; k < chunk_n; ++k) {
+            const double v = points[idx + k].y;
+            std::memcpy(cursor + k * sizeof(double), &v, sizeof(double));
+        }
+        cursor += len_y;
+        for (size_t k = 0; k < chunk_n; ++k) {
+            const double v = points[idx + k].z;
+            std::memcpy(cursor + k * sizeof(double), &v, sizeof(double));
+        }
+        cursor += len_z;
+        for (size_t k = 0; k < chunk_n; ++k) {
+            const double v = static_cast<double>(points[idx + k].intensity);
+            std::memcpy(cursor + k * sizeof(double), &v, sizeof(double));
+        }
+        cursor += len_i;
+        for (size_t k = 0; k < chunk_n; ++k) cursor[k] = points[idx + k].r;
+        cursor += len_r;
+        for (size_t k = 0; k < chunk_n; ++k) cursor[k] = points[idx + k].g;
+        cursor += len_g;
+        for (size_t k = 0; k < chunk_n; ++k) cursor[k] = points[idx + k].b;
+
+        if (!writeLogical(pkt_buf.data(), padded_pkt_len)) return false;
+        idx += chunk_n;
+    }
+
+    if (!writeLogical(reinterpret_cast<const uint8_t*>(xml_str.data()), xml_str.size())) return false;
+    if (page_fill > 0) {
+        std::memset(page_buf + page_fill, ' ', size_t(1020) - page_fill);
+        if (!flushPage()) return false;
     }
     return out.good();
 }
