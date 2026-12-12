@@ -197,7 +197,10 @@ void HardwareRegistry::populateBuiltInCatalog() {
         e.device_id = "inertial_sense_uins3_imx5";
         e.display_name = "Inertial Sense IMX-6 / IMX-5 / uINS-3 RUG-3 Dual RTK (Nav-Grade IMU + RTK)";
         e.vendor = "Inertial Sense";
-        e.vid_pid_prefixes = {"0403:6001", "0403:6015", "0483:5740", "10C4:EA60"};
+        e.vid_pid_prefixes = {
+            "03EB:6124", "1F9B:", "0403:6001", "0403:6015",
+            "0483:5740", "10C4:EA60", "1A86:55D2", "1A86:7523"
+        };
         e.capabilities = slam::SENSOR_IMU | slam::SENSOR_GNSS_RTK;
         e.recommended_profile_id = "scanar_stereo_dual_rtk";
         e.sdk_name = "AV Scan Native Inertial Sense Protocol ($PIMU/$GNGGA)";
@@ -205,7 +208,7 @@ void HardwareRegistry::populateBuiltInCatalog() {
         e.sdk_download_url_win64 = "https://github.com/inertialsense/inertial-sense-sdk/releases/latest";
         e.sdk_download_url_linux_x64 = "https://github.com/inertialsense/inertial-sense-sdk/releases/latest";
         e.sdk_download_url_linux_arm64 = "https://github.com/inertialsense/inertial-sense-sdk/releases/latest";
-        e.optimization_summary = "Priority-1 nav-grade IMU (IMX-6/IMX-5) + independent Dual-RTK GPS (uINS-3) built in";
+        e.optimization_summary = "Priority-1 nav-grade IMU (IMX-6/IMX-5/uINS-3) + Dual-RTK GPS built in";
         e.built_in_native = true;
         entries_.push_back(e);
     }
@@ -238,6 +241,25 @@ void HardwareRegistry::populateBuiltInCatalog() {
         e.sdk_name = "AV-SLAM Native UVC + LK Mono-VIO";
         e.sdk_license = "Proprietary Native";
         e.optimization_summary = "Plug-and-play UVC capture + sparse Lucas-Kanade visual odometry";
+        e.built_in_native = true;
+        entries_.push_back(e);
+    }
+
+    // 10. ELP / Arducam / Global Shutter External USB UVC Camera
+    {
+        HardwareRegistryEntry e;
+        e.device_id = "elp_external_uvc_camera";
+        e.display_name = "ELP / Global Shutter External USB UVC Camera";
+        e.vendor = "ELP / UVC";
+        e.vid_pid_prefixes = {
+            "32E4:", "05A3:", "1E4E:", "0C45:", "1BCF:",
+            "0BDA:", "2BDF:", "15AA:", "04F2:", "13D3:"
+        };
+        e.capabilities = slam::SENSOR_RGB_CAMERA;
+        e.recommended_profile_id = "scanar_mono_airy";
+        e.sdk_name = "AV-SLAM Native UVC + Dense Mono-VIO";
+        e.sdk_license = "Proprietary Native";
+        e.optimization_summary = "Plug-and-play external UVC camera for AV ScanAR colorization & Mono-VIO";
         e.built_in_native = true;
         entries_.push_back(e);
     }
