@@ -15,6 +15,7 @@ struct WorkView {
     int w{0};
     int h{0};
     float fx{100.0f}, fy{100.0f}, cx{80.0f}, cy{60.0f};
+    core::CameraIntrinsics intr{};
     std::vector<float> gray;   // [w * h] in [0..255]
     std::vector<uint8_t> rgb;  // [w * h * 3]
 };
@@ -43,6 +44,20 @@ bool buildWorkView(const core::RgbFrame& src, int target_w, WorkView& out) {
     const float src_cy = static_cast<float>((src.intrinsics.cy > 1.0) ? src.intrinsics.cy : (sh * 0.5));
     out.cx = (src_cx - center_shift) * inv_ds;
     out.cy = (src_cy - center_shift) * inv_ds;
+    out.intr = src.intrinsics;
+    out.intr.width = dw;
+    out.intr.height = dh;
+    out.intr.fx = out.fx;
+    out.intr.fy = out.fy;
+    out.intr.cx = out.cx;
+    out.intr.cy = out.cy;
+    if (src.intrinsics.valid_circle_radius_px > 10.0) {
+        const double mcx = (src.intrinsics.valid_circle_cx > 1.0) ? src.intrinsics.valid_circle_cx : src_cx;
+        const double mcy = (src.intrinsics.valid_circle_cy > 1.0) ? src.intrinsics.valid_circle_cy : src_cy;
+        out.intr.valid_circle_cx = (mcx - center_shift) * inv_ds;
+        out.intr.valid_circle_cy = (mcy - center_shift) * inv_ds;
+        out.intr.valid_circle_radius_px = src.intrinsics.valid_circle_radius_px * inv_ds;
+    }
 
     out.gray.resize(static_cast<size_t>(dw * dh));
     out.rgb.resize(static_cast<size_t>(dw * dh * 3));
@@ -93,6 +108,18 @@ WorkView downsampleHalfView(const WorkView& src) {
     dst.fy = src.fy * 0.5f;
     dst.cx = (src.cx - 0.5f) * 0.5f;
     dst.cy = (src.cy - 0.5f) * 0.5f;
+    dst.intr = src.intr;
+    dst.intr.width = dst.w;
+    dst.intr.height = dst.h;
+    dst.intr.fx = dst.fx;
+    dst.intr.fy = dst.fy;
+    dst.intr.cx = dst.cx;
+    dst.intr.cy = dst.cy;
+    if (src.intr.valid_circle_radius_px > 10.0) {
+        dst.intr.valid_circle_cx = (src.intr.valid_circle_cx - 0.5) * 0.5;
+        dst.intr.valid_circle_cy = (src.intr.valid_circle_cy - 0.5) * 0.5;
+        dst.intr.valid_circle_radius_px = src.intr.valid_circle_radius_px * 0.5;
+    }
     dst.gray.resize(static_cast<size_t>(dst.w * dst.h));
     for (int y = 0; y < dst.h; ++y) {
         const size_t r0 = static_cast<size_t>((y * 2) * src.w);
@@ -146,13 +173,21 @@ inline float evalMultiViewZncc(const float ref_p[9],
         const auto& ps = sources[static_cast<size_t>(s)];
         const auto& sv = use_half ? ps.half_view : ps.view;
         const float px = ax[s] + rho * ps.t[0];
-        if (px <= 0.15f) continue;
         const float py = ay[s] + rho * ps.t[1];
         const float pz = az[s] + rho * ps.t[2];
-        const float inv_px = 1.0f / px;
-        const float us = sv.cx - sv.fx * (py * inv_px);
-        const float vs = sv.cy - sv.fy * (pz * inv_px);
-        if (us < 2.0f || vs < 2.0f || us > static_cast<float>(sv.w - 3) || vs > static_cast<float>(sv.h - 3)) {
+        float us = 0.0f, vs = 0.0f;
+        if (sv.intr.lens_model == core::LensModel::FISHEYE_EQUIDISTANT) {
+            double du = 0.0, dv = 0.0;
+            if (!sv.intr.projectFluPoint(math::Vec3d(px, py, pz), du, dv, true)) continue;
+            us = static_cast<float>(du);
+            vs = static_cast<float>(dv);
+        } else {
+            if (px <= 0.15f) continue;
+            const float inv_px = 1.0f / px;
+            us = sv.cx - sv.fx * (py * inv_px);
+            vs = sv.cy - sv.fy * (pz * inv_px);
+        }
+        if (!sv.intr.isInsideValidMask(us, vs, 2.5)) {
             continue;
         }
 
@@ -307,8 +342,9 @@ bool AvDenseMonoMvs::reconstructDenseFrame(
         const float inv_fy_h = 1.0f / ref_half.fy;
         std::vector<float> pscores(static_cast<size_t>(n_coarse), -2.0f);
         for (int y = 2; y < hh - 2; ++y) {
-            const float ray_z = (ref_half.cy - static_cast<float>(y)) * inv_fy_h;
+            const float ray_z_pin = (ref_half.cy - static_cast<float>(y)) * inv_fy_h;
             for (int x = 2; x < hw - 2; ++x) {
+                if (!ref_half.intr.isInsideValidMask(x, y, 2.5)) continue;
                 float ref_p[9];
                 float ref_mean = 0.0f;
                 int pi = 0;
@@ -329,16 +365,27 @@ bool AvDenseMonoMvs::reconstructDenseFrame(
                 const float inv_rn = 1.0f / std::sqrt(ref_var);
                 for (int k = 0; k < 9; ++k) ref_p[k] *= inv_rn;
 
-                const float ray_y = (ref_half.cx - static_cast<float>(x)) * inv_fx_h;
+                float rx = 1.0f, ry = (ref_half.cx - static_cast<float>(x)) * inv_fx_h, rz = ray_z_pin;
+                if (ref_half.intr.lens_model == core::LensModel::FISHEYE_EQUIDISTANT) {
+                    const math::Vec3d rflu = ref_half.intr.unprojectToFluRay(x, y);
+                    rx = static_cast<float>(rflu.x);
+                    ry = static_cast<float>(rflu.y);
+                    rz = static_cast<float>(rflu.z);
+                }
                 float ax[4], ay[4], az[4], u_inf[4], v_inf[4];
                 bool inf_ok[4];
                 for (int s = 0; s < n_src; ++s) {
                     const float* R = sources[static_cast<size_t>(s)].R;
-                    ax[s] = R[0] + R[1] * ray_y + R[2] * ray_z;
-                    ay[s] = R[3] + R[4] * ray_y + R[5] * ray_z;
-                    az[s] = R[6] + R[7] * ray_y + R[8] * ray_z;
+                    ax[s] = R[0] * rx + R[1] * ry + R[2] * rz;
+                    ay[s] = R[3] * rx + R[4] * ry + R[5] * rz;
+                    az[s] = R[6] * rx + R[7] * ry + R[8] * rz;
                     const auto& sv = sources[static_cast<size_t>(s)].half_view;
-                    if (ax[s] > 0.1f) {
+                    double du = 0.0, dv = 0.0;
+                    if (sv.intr.lens_model == core::LensModel::FISHEYE_EQUIDISTANT) {
+                        inf_ok[s] = sv.intr.projectFluPoint(math::Vec3d(ax[s], ay[s], az[s]), du, dv, true);
+                        u_inf[s] = static_cast<float>(du);
+                        v_inf[s] = static_cast<float>(dv);
+                    } else if (ax[s] > 0.1f) {
                         u_inf[s] = sv.cx - sv.fx * (ay[s] / ax[s]);
                         v_inf[s] = sv.cy - sv.fy * (az[s] / ax[s]);
                         inf_ok[s] = true;
@@ -393,9 +440,10 @@ bool AvDenseMonoMvs::reconstructDenseFrame(
     constexpr int kFineHalfSpan = 5;  // 11 fine planes covering +/- 1.25 coarse bins!
 
     for (int y = 2; y < h - 2; ++y) {
-        const float ray_z = (ref.cy - static_cast<float>(y)) * inv_fy;
+        const float ray_z_pin = (ref.cy - static_cast<float>(y)) * inv_fy;
         const int cy0 = std::clamp(y / 2, 1, hh - 2);
         for (int x = 2; x < w - 2; ++x) {
+            if (!ref.intr.isInsideValidMask(x, y, 2.5)) continue;
             // Pull best coarse inverse-depth seed from local 3x3 half-res neighborhood (handles edges cleanly!)
             const int cx0 = std::clamp(x / 2, 1, hw - 2);
             float seed_rho = coarse_rho_map[static_cast<size_t>(cy0 * hw + cx0)];
@@ -434,16 +482,27 @@ bool AvDenseMonoMvs::reconstructDenseFrame(
             for (int k = 0; k < 9; ++k) ref_p[k] *= inv_rn;
             stats.textured_pixels++;
 
-            const float ray_y = (ref.cx - static_cast<float>(x)) * inv_fx;
+            float rx = 1.0f, ry = (ref.cx - static_cast<float>(x)) * inv_fx, rz = ray_z_pin;
+            if (ref.intr.lens_model == core::LensModel::FISHEYE_EQUIDISTANT) {
+                const math::Vec3d rflu = ref.intr.unprojectToFluRay(x, y);
+                rx = static_cast<float>(rflu.x);
+                ry = static_cast<float>(rflu.y);
+                rz = static_cast<float>(rflu.z);
+            }
             float ax[4], ay[4], az[4], u_inf[4], v_inf[4];
             bool inf_ok[4];
             for (int s = 0; s < n_src; ++s) {
                 const float* R = sources[static_cast<size_t>(s)].R;
-                ax[s] = R[0] + R[1] * ray_y + R[2] * ray_z;
-                ay[s] = R[3] + R[4] * ray_y + R[5] * ray_z;
-                az[s] = R[6] + R[7] * ray_y + R[8] * ray_z;
+                ax[s] = R[0] * rx + R[1] * ry + R[2] * rz;
+                ay[s] = R[3] * rx + R[4] * ry + R[5] * rz;
+                az[s] = R[6] * rx + R[7] * ry + R[8] * rz;
                 const auto& sv = sources[static_cast<size_t>(s)].view;
-                if (ax[s] > 0.1f) {
+                double du = 0.0, dv = 0.0;
+                if (sv.intr.lens_model == core::LensModel::FISHEYE_EQUIDISTANT) {
+                    inf_ok[s] = sv.intr.projectFluPoint(math::Vec3d(ax[s], ay[s], az[s]), du, dv, true);
+                    u_inf[s] = static_cast<float>(du);
+                    v_inf[s] = static_cast<float>(dv);
+                } else if (ax[s] > 0.1f) {
                     u_inf[s] = sv.cx - sv.fx * (ay[s] / ax[s]);
                     v_inf[s] = sv.cy - sv.fy * (az[s] / ax[s]);
                     inf_ok[s] = true;
@@ -621,11 +680,18 @@ bool AvDenseMonoMvs::reconstructDenseFrame(
             if (d <= 0.0f || !std::isfinite(d)) continue;
             if ((seen++ % stride) != 0) continue;
 
-            const double ray_y = static_cast<double>(ref.cx - static_cast<float>(x)) / static_cast<double>(ref.fx);
             core::LidarPointXYZIRT pt;
-            pt.x = static_cast<double>(d);
-            pt.y = static_cast<double>(d) * ray_y;
-            pt.z = static_cast<double>(d) * ray_z;
+            if (ref.intr.lens_model == core::LensModel::FISHEYE_EQUIDISTANT) {
+                const math::Vec3d rflu = ref.intr.unprojectToFluRay(x, y);
+                pt.x = static_cast<double>(d) * rflu.x;
+                pt.y = static_cast<double>(d) * rflu.y;
+                pt.z = static_cast<double>(d) * rflu.z;
+            } else {
+                const double ray_y = static_cast<double>(ref.cx - static_cast<float>(x)) / static_cast<double>(ref.fx);
+                pt.x = static_cast<double>(d);
+                pt.y = static_cast<double>(d) * ray_y;
+                pt.z = static_cast<double>(d) * ray_z;
+            }
             pt.range_m = static_cast<float>(std::sqrt(pt.x * pt.x + pt.y * pt.y + pt.z * pt.z));
             pt.timestamp_sec = src_rgb.timestamp_sec;
             pt.intensity = 190.0f;

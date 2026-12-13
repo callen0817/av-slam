@@ -2,6 +2,7 @@
 #include "avscan/backend/GlobalScanRefiner.hpp"
 #include "avscan/backend/PoseGraphOptimizer.hpp"
 #include "avscan/backend/ScanContext.hpp"
+#include "avscan/calibration/CameraLensCalibrator.hpp"
 #include "avscan/calibration/OnlineAutoCalibrator.hpp"
 #include "avscan/core/DeviceMountProfile.hpp"
 #include "avscan/processing/PointCloudCleanup.hpp"
@@ -10,6 +11,7 @@
 #include "avscan/sensors/AiryUdpReceiver.hpp"
 #include "avscan/slam/AvDenseMonoMvs.hpp"
 #include "avscan/slam/AvSlamEngine.hpp"
+#include "avscan/slam/SensorAgnosticSlamEngine.hpp"
 #include "avscan/sync/TimeSynchronizer.hpp"
 
 #include <algorithm>
@@ -820,6 +822,150 @@ bool testPlatformScopedHierarchicalCatalog() {
     return true;
 }
 
+bool testUniversalLensProjectUnprojectAndAutoMask() {
+    // 1. Pinhole Brown-Conrady round-trip accuracy
+    core::CameraIntrinsics pin;
+    pin.width = 640; pin.height = 480;
+    pin.fx = 290.05; pin.fy = 291.03; pin.cx = 295.71; pin.cy = 229.42;
+    pin.dist_coeffs = {-0.238, 0.0362, 0.0019, 0.0050, 0.0};
+    pin.lens_model = core::LensModel::PINHOLE_RADTAN;
+
+    double max_pin_err = 0.0;
+    for (double u : {120.0, 295.7, 510.0}) {
+        for (double v : {90.0, 229.4, 390.0}) {
+            const math::Vec3d ray = pin.unproject(u, v);
+            const math::Vec2d uv2 = pin.project(ray, true);
+            max_pin_err = std::max(max_pin_err, std::hypot(uv2.x - u, uv2.y - v));
+        }
+    }
+    if (max_pin_err > 0.02) {
+        std::printf("[FAIL] Pinhole round-trip error too high: %.4f px\n", max_pin_err);
+        return false;
+    }
+
+    // 2. Fisheye Kannala-Brandt equidistant round-trip accuracy out to ~80 deg off-axis
+    core::CameraIntrinsics fish;
+    fish.width = 640; fish.height = 480;
+    fish.fx = 155.0; fish.fy = 155.0; fish.cx = 320.0; fish.cy = 240.0;
+    fish.dist_coeffs = {-0.04, 0.012, -0.002, 0.0005, 0.0};
+    fish.lens_model = core::LensModel::FISHEYE_EQUIDISTANT;
+
+    double max_fish_err = 0.0;
+    for (double deg : {0.0, 25.0, 55.0, 80.0}) {
+        const double th = deg * math::kDegToRad;
+        const math::Vec3d p_cam(std::sin(th) * 0.8, std::sin(th) * 0.6, std::cos(th));
+        const math::Vec2d uv = fish.project(p_cam, true);
+        const math::Vec3d ray = fish.unproject(uv.x, uv.y);
+        const math::Vec2d uv2 = fish.project(ray, true);
+        max_fish_err = std::max(max_fish_err, std::hypot(uv2.x - uv.x, uv2.y - uv.y));
+    }
+    if (max_fish_err > 0.02) {
+        std::printf("[FAIL] Fisheye round-trip error too high: %.4f px\n", max_fish_err);
+        return false;
+    }
+
+    // 3. Auto circular lens-barrel vignette mask detection (mirrors live 48MP ELP circular frame)
+    std::vector<uint8_t> gray(640 * 480, 18);
+    for (int y = 0; y < 480; ++y) {
+        for (int x = 0; x < 640; ++x) {
+            const double r = std::hypot(x - 320.0, y - 240.0);
+            if (r <= 220.0) {
+                gray[static_cast<size_t>(y * 640 + x)] = 210;
+            }
+        }
+    }
+    core::CameraIntrinsics auto_intr;
+    auto_intr.width = 640; auto_intr.height = 480;
+    auto_intr.fx = 512.0; auto_intr.fy = 512.0; auto_intr.cx = 320.0; auto_intr.cy = 240.0;
+    const auto det = calibration::CameraLensCalibrator::detectCircularMaskAndLens(gray, 640, 480, auto_intr);
+    if (!det.circular_lens_detected ||
+        auto_intr.lens_model != core::LensModel::FISHEYE_EQUIDISTANT ||
+        auto_intr.valid_circle_radius_px < 185.0 || auto_intr.valid_circle_radius_px > 225.0 ||
+        auto_intr.isInsideValidMask(20.0, 20.0) || !auto_intr.isInsideValidMask(320.0, 240.0)) {
+        std::printf("[FAIL] Auto circular lens mask detection failed (det=%d, R=%.1f)\n",
+                    det.circular_lens_detected ? 1 : 0, auto_intr.valid_circle_radius_px);
+        return false;
+    }
+
+    std::printf("[PASS] Universal Lens Project/Unproject & Auto-Vignette Mask (pin_err=%.5f px, fish_err=%.5f px, mask_R=%.1f px)\n",
+                max_pin_err, max_fish_err, auto_intr.valid_circle_radius_px);
+    return true;
+}
+
+bool testPureMonocularNoImuEssentialAndLocalBA() {
+    // Synthesize a textured 3D multi-depth scene (wall at x=2.6m with protruding depth variation)
+    // and move camera purely sideways with ZERO IMU -> validates 8-Point RANSAC Essential Matrix + Local BA!
+    const int W = 320, H = 240;
+    core::CameraIntrinsics intr;
+    intr.width = W; intr.height = H;
+    intr.fx = 260.0; intr.fy = 260.0; intr.cx = 160.0; intr.cy = 120.0;
+    intr.lens_model = core::LensModel::PINHOLE_RADTAN;
+
+    auto renderSceneFrame = [&](const math::SE3d& T_wb, double ts) -> core::RgbFrame {
+        core::RgbFrame f;
+        f.timestamp_sec = ts;
+        f.intrinsics = intr;
+        f.rgb_bytes.resize(static_cast<size_t>(W * H * 3));
+        f.gray_bytes.resize(static_cast<size_t>(W * H));
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const math::Vec3d ray_b = intr.unprojectToFluRay(x, y);
+                const math::Vec3d ray_w = (T_wb.so3 * ray_b).normalized();
+                // Multi-depth curved room surface so Essential Matrix is non-degenerate (non-planar!)
+                double t_hit = (2.6 - T_wb.t.x) / std::max(0.15, ray_w.x);
+                math::Vec3d pw = T_wb.t + ray_w * t_hit;
+                // Add 3D depth relief (central box + side columns)
+                const double relief = 0.45 * std::sin(pw.y * 2.2) * std::cos(pw.z * 2.0);
+                t_hit = (2.6 - relief - T_wb.t.x) / std::max(0.15, ray_w.x);
+                pw = T_wb.t + ray_w * t_hit;
+
+                // Crisp high-contrast multi-frequency checkerboard + grid texture for Shi-Tomasi corners
+                const double gx = std::sin(pw.y * 19.0) * std::cos(pw.z * 19.0);
+                const double gx2 = std::sin(pw.y * 43.0 + 0.7) * std::sin(pw.z * 37.0 + 0.3);
+                const int lum = std::clamp(static_cast<int>(128.0 + 75.0 * gx + 40.0 * gx2), 15, 245);
+                const size_t idx = static_cast<size_t>(y * W + x);
+                f.gray_bytes[idx] = static_cast<uint8_t>(lum);
+                f.rgb_bytes[idx * 3 + 0] = static_cast<uint8_t>(lum);
+                f.rgb_bytes[idx * 3 + 1] = static_cast<uint8_t>(std::min(255, lum + 10));
+                f.rgb_bytes[idx * 3 + 2] = static_cast<uint8_t>(std::max(0, lum - 10));
+            }
+        }
+        return f;
+    };
+
+    slam::SensorAgnosticSlamEngine engine;
+    size_t total_pts = 0;
+    bool initialized = false;
+    for (int i = 0; i < 16; ++i) {
+        const double ty = static_cast<double>(i) * 0.045;  // 0.0 -> 0.675 m pure sideways motion
+        const math::SE3d T_true(math::SO3d(), math::Vec3d(0.0, ty, 0.0));
+        slam::UniversalSensorBundle b;
+        b.sequence_id = static_cast<uint64_t>(i + 1);
+        b.timestamp_sec = 10.0 + static_cast<double>(i) * 0.05;
+        b.rgb_frame = renderSceneFrame(T_true, b.timestamp_sec);
+        // Explicitly ZERO IMU measurements!
+        core::LidarFrame body_f, world_f;
+        slam::EstimatorMetrics m;
+        engine.processUniversalBundle(b, body_f, world_f, m);
+        total_pts += world_f.points.size();
+        if (engine.getAgnosticStatus().mode_summary == "Monocular PnP AV-SLAM") {
+            initialized = true;
+        }
+    }
+
+    const auto st = engine.getCurrentState();
+    const double rot_err_deg = st.T_world_body.so3.log().norm() * math::kRadToDeg;
+    const double moved_m = st.T_world_body.t.norm();
+    if (!initialized || rot_err_deg > 10.0 || moved_m < 0.15 || total_pts < 20) {
+        std::printf("[FAIL] Pure-Mono (No-IMU) Essential Matrix + Local BA failed (init=%d, rot_err=%.2f deg, moved=%.2f m, pts=%zu)\n",
+                    initialized ? 1 : 0, rot_err_deg, moved_m, total_pts);
+        return false;
+    }
+    std::printf("[PASS] Pure-Monocular (ZERO IMU) 8-Pt RANSAC Essential Matrix + Local BA (rot_err=%.2f deg, moved=%.2f m, pts=%zu)\n",
+                rot_err_deg, moved_m, total_pts);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -844,6 +990,12 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!testPlatformScopedHierarchicalCatalog()) {
+        return 1;
+    }
+    if (!testUniversalLensProjectUnprojectAndAutoMask()) {
+        return 1;
+    }
+    if (!testPureMonocularNoImuEssentialAndLocalBA()) {
         return 1;
     }
 

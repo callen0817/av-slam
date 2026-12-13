@@ -202,11 +202,20 @@ private:
         bool active{true};
     };
 
+    struct MonoKfObs {
+        uint64_t lm_id{0};
+        double u{0.0};
+        double v{0.0};
+    };
+
     struct MonoKeyframe {
         core::RgbFrame rgb;
         math::SE3d T_world_body{math::SE3d::Identity()};
         double timestamp_sec{0.0};
+        std::vector<MonoKfObs> obs;
     };
+
+    void runLocalBundleAdjustment(bool has_imu_scale);
 
     bool runMonocularDirectStep(const core::RgbFrame& rgb,
                                 const std::vector<core::ImuMeasurement>& imus,

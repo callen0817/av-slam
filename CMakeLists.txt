@@ -39,6 +39,7 @@ set(AVSLAM_CORE_SOURCES
     src/slam/SensorAgnosticSlamEngine.cpp
     src/calibration/TargetlessCalibrator.cpp
     src/calibration/OnlineAutoCalibrator.cpp
+    src/calibration/CameraLensCalibrator.cpp
     src/backend/ScanContext.cpp
     src/backend/GicpVerifier.cpp
     src/backend/PoseGraphOptimizer.cpp
