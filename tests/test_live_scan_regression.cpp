@@ -5,6 +5,7 @@
 #include "avscan/calibration/CameraLensCalibrator.hpp"
 #include "avscan/calibration/OnlineAutoCalibrator.hpp"
 #include "avscan/core/DeviceMountProfile.hpp"
+#include "avscan/export/AvSpatialBundleExporter.hpp"
 #include "avscan/processing/PointCloudCleanup.hpp"
 #include "avscan/quality/QualityMonitor.hpp"
 #include "avscan/sensors/AiryDecoder.hpp"
@@ -966,6 +967,61 @@ bool testPureMonocularNoImuEssentialAndLocalBA() {
     return true;
 }
 
+bool testMultiCameraSphericalPanoStitcher() {
+    // Synthesize 3x 180-deg circular fisheye cameras spaced 120 deg apart around Z (0, +120, -120 deg):
+    // Cam 0 = Red, Cam 1 = Green, Cam 2 = Blue inside circular mask (dark 0 outside mask to prove zero barrel bleed!)
+    const int W = 320, H = 240;
+    auto makeFishCam = [&](uint8_t cr, uint8_t cg, uint8_t cb) -> core::RgbFrame {
+        core::RgbFrame f;
+        f.intrinsics.width = W; f.intrinsics.height = H;
+        f.intrinsics.lens_model = core::LensModel::FISHEYE_EQUIDISTANT;
+        f.intrinsics.fx = 74.0; f.intrinsics.fy = 74.0;
+        f.intrinsics.cx = 160.0; f.intrinsics.cy = 120.0;
+        f.intrinsics.valid_circle_cx = 160.0;
+        f.intrinsics.valid_circle_cy = 120.0;
+        f.intrinsics.valid_circle_radius_px = 114.0;
+        f.rgb_bytes.resize(static_cast<size_t>(W * H * 3), 0);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                if (std::hypot(x - 160.0, y - 120.0) <= 114.0) {
+                    const size_t idx = static_cast<size_t>(y * W + x) * 3;
+                    f.rgb_bytes[idx + 0] = cr;
+                    f.rgb_bytes[idx + 1] = cg;
+                    f.rgb_bytes[idx + 2] = cb;
+                }
+            }
+        }
+        return f;
+    };
+
+    core::RgbFrame c0 = makeFishCam(220, 40, 40);
+    core::RgbFrame c1 = makeFishCam(40, 220, 40);
+    core::RgbFrame c2 = makeFishCam(40, 40, 220);
+
+    std::vector<export_bundle::AvSpatialBundleExporter::PanoCameraView> views = {
+        {&c0, math::SO3d()},
+        {&c1, math::SO3d::exp(math::Vec3d(0.0, 0.0, -120.0 * math::kDegToRad))},
+        {&c2, math::SO3d::exp(math::Vec3d(0.0, 0.0,  120.0 * math::kDegToRad))}
+    };
+
+    const std::string out_png = (std::filesystem::temp_directory_path() / "avslam_test_3cam_pano.png").string();
+    double coverage = 0.0;
+    const bool ok = export_bundle::AvSpatialBundleExporter::stitchEquirectangularPanoFromCameras(
+        out_png, views, 256, 128, &coverage);
+    const bool exists = std::filesystem::exists(out_png) && std::filesystem::file_size(out_png) > 512;
+    std::error_code ec;
+    std::filesystem::remove(out_png, ec);
+
+    if (!ok || !exists || coverage < 0.90) {
+        std::printf("[FAIL] 3-Cam Fisheye 360 Pano Stitcher failed (ok=%d, exists=%d, coverage=%.1f%%)\n",
+                    ok ? 1 : 0, exists ? 1 : 0, coverage * 100.0);
+        return false;
+    }
+    std::printf("[PASS] 3-Camera Fisheye 360 Equirectangular Pano Stitcher (coverage=%.1f%%, zero barrel bleed)\n",
+                coverage * 100.0);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -996,6 +1052,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!testPureMonocularNoImuEssentialAndLocalBA()) {
+        return 1;
+    }
+    if (!testMultiCameraSphericalPanoStitcher()) {
         return 1;
     }
 

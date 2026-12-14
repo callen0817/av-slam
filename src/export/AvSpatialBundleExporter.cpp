@@ -428,6 +428,123 @@ bool AvSpatialBundleExporter::renderEquirectangularPanoPng(
     return writeRgbPng(out_png_path, width, height, filled);
 }
 
+bool AvSpatialBundleExporter::stitchEquirectangularPanoFromCameras(
+    const std::string& out_png_path,
+    const std::vector<PanoCameraView>& cameras,
+    uint32_t width,
+    uint32_t height,
+    double* out_coverage_ratio) {
+    if (width < 32 || height < 16 || cameras.empty()) return false;
+
+    struct ValidView {
+        const core::RgbFrame* rgb{nullptr};
+        math::SO3d R_cam_rig{};
+        int cw{0}, ch{0};
+        double mcx{0.0}, mcy{0.0}, mr{0.0};
+    };
+    std::vector<ValidView> views;
+    views.reserve(cameras.size());
+    for (const auto& c : cameras) {
+        if (!c.rgb) continue;
+        const int cw = c.rgb->intrinsics.width;
+        const int ch = c.rgb->intrinsics.height;
+        if (cw < 16 || ch < 16 || c.rgb->rgb_bytes.size() < static_cast<size_t>(cw * ch * 3)) continue;
+        ValidView vv;
+        vv.rgb = c.rgb;
+        vv.R_cam_rig = c.R_cam_rig;
+        vv.cw = cw;
+        vv.ch = ch;
+        vv.mcx = (c.rgb->intrinsics.valid_circle_cx > 1.0) ? c.rgb->intrinsics.valid_circle_cx : c.rgb->intrinsics.cx;
+        vv.mcy = (c.rgb->intrinsics.valid_circle_cy > 1.0) ? c.rgb->intrinsics.valid_circle_cy : c.rgb->intrinsics.cy;
+        vv.mr  = c.rgb->intrinsics.valid_circle_radius_px;
+        views.push_back(vv);
+    }
+    if (views.empty()) return false;
+
+    const size_t n_px = static_cast<size_t>(width) * height;
+    std::vector<uint8_t> rgb(n_px * 3, 0);
+    constexpr double kPi = 3.14159265358979323846;
+    size_t covered = 0;
+
+    for (uint32_t y = 0; y < height; ++y) {
+        const double v_norm = (static_cast<double>(y) + 0.5) / static_cast<double>(height);
+        const double el = (0.5 - v_norm) * kPi;
+        const double cos_el = std::cos(el);
+        const double sin_el = std::sin(el);
+        const double horizon = 1.0 - std::min(1.0, std::abs(v_norm - 0.5) * 2.0);
+        const uint8_t bg_r = static_cast<uint8_t>(12.0 + 14.0 * horizon);
+        const uint8_t bg_g = static_cast<uint8_t>(16.0 + 18.0 * horizon);
+        const uint8_t bg_b = static_cast<uint8_t>(24.0 + 24.0 * horizon);
+
+        for (uint32_t x = 0; x < width; ++x) {
+            const double u_norm = (static_cast<double>(x) + 0.5) / static_cast<double>(width);
+            const double az = (0.5 - u_norm) * (2.0 * kPi);
+            const math::Vec3d ray_rig(cos_el * std::cos(az), cos_el * std::sin(az), sin_el);
+
+            double sum_r = 0.0, sum_g = 0.0, sum_b = 0.0, sum_w = 0.0;
+            for (const auto& vv : views) {
+                const math::Vec3d ray_cam = vv.R_cam_rig * ray_rig;
+                double pu = 0.0, pv = 0.0;
+                if (!vv.rgb->intrinsics.projectFluPoint(ray_cam, pu, pv, true)) continue;
+                if (!vv.rgb->intrinsics.isInsideValidMask(pu, pv, 3.0)) continue;
+
+                // Smooth feather weight: higher near optical center, tapering smoothly to 0 at mask/frame edge
+                double w = 1.0;
+                if (vv.mr > 10.0) {
+                    const double dn = std::clamp(std::hypot(pu - vv.mcx, pv - vv.mcy) / vv.mr, 0.0, 1.0);
+                    const double edge = std::max(0.02, 1.0 - dn);
+                    w = edge * edge;
+                } else {
+                    const double ex = std::min(pu, static_cast<double>(vv.cw - 1) - pu) / (0.5 * static_cast<double>(vv.cw));
+                    const double ey = std::min(pv, static_cast<double>(vv.ch - 1) - pv) / (0.5 * static_cast<double>(vv.ch));
+                    const double edge = std::clamp(std::min(ex, ey), 0.02, 1.0);
+                    w = edge * edge;
+                }
+
+                // Bilinear RGB sample
+                const int x0 = std::clamp(static_cast<int>(std::floor(pu)), 0, vv.cw - 2);
+                const int y0 = std::clamp(static_cast<int>(std::floor(pv)), 0, vv.ch - 2);
+                const double fx = std::clamp(pu - x0, 0.0, 1.0);
+                const double fy = std::clamp(pv - y0, 0.0, 1.0);
+                const size_t i00 = static_cast<size_t>(y0 * vv.cw + x0) * 3;
+                const size_t i10 = i00 + 3;
+                const size_t i01 = i00 + static_cast<size_t>(vv.cw) * 3;
+                const size_t i11 = i01 + 3;
+                const auto& b = vv.rgb->rgb_bytes;
+                const double w00 = (1.0 - fx) * (1.0 - fy);
+                const double w10 = fx * (1.0 - fy);
+                const double w01 = (1.0 - fx) * fy;
+                const double w11 = fx * fy;
+                const double sr = w00 * b[i00] + w10 * b[i10] + w01 * b[i01] + w11 * b[i11];
+                const double sg = w00 * b[i00 + 1] + w10 * b[i10 + 1] + w01 * b[i01 + 1] + w11 * b[i11 + 1];
+                const double sb = w00 * b[i00 + 2] + w10 * b[i10 + 2] + w01 * b[i01 + 2] + w11 * b[i11 + 2];
+
+                sum_r += w * sr;
+                sum_g += w * sg;
+                sum_b += w * sb;
+                sum_w += w;
+            }
+
+            const size_t oidx = (static_cast<size_t>(y) * width + x) * 3;
+            if (sum_w > 1e-6) {
+                rgb[oidx + 0] = static_cast<uint8_t>(std::clamp(sum_r / sum_w + 0.5, 0.0, 255.0));
+                rgb[oidx + 1] = static_cast<uint8_t>(std::clamp(sum_g / sum_w + 0.5, 0.0, 255.0));
+                rgb[oidx + 2] = static_cast<uint8_t>(std::clamp(sum_b / sum_w + 0.5, 0.0, 255.0));
+                covered++;
+            } else {
+                rgb[oidx + 0] = bg_r;
+                rgb[oidx + 1] = bg_g;
+                rgb[oidx + 2] = bg_b;
+            }
+        }
+    }
+
+    if (out_coverage_ratio) {
+        *out_coverage_ratio = (n_px > 0) ? (static_cast<double>(covered) / static_cast<double>(n_px)) : 0.0;
+    }
+    return writeRgbPng(out_png_path, width, height, rgb);
+}
+
 bool AvSpatialBundleExporter::exportWalkthroughBundle(const std::string& session_dir,
                                                     const AvShowcaseProjectConfig& config,
                                                     const std::vector<core::LidarPointXYZIRT>& global_cloud,

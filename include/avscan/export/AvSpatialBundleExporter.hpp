@@ -89,6 +89,22 @@ public:
         const math::SE3d& T_world_station,
         uint32_t width = 1024,
         uint32_t height = 512);
+
+    // 7. Directly stitches a 360° x 180° ASTM E2807 photo equirectangular panorama PNG from
+    //    1..N connected cameras (Pinhole OR Fisheye Kannala-Brandt, respecting circular barrel masks)
+    //    with smooth overlap feather-blending.
+    struct PanoCameraView {
+        const core::RgbFrame* rgb{nullptr};
+        // Maps rig-body FLU ray (+X fwd, +Y left, +Z up) -> this camera's local FLU frame
+        math::SO3d R_cam_rig{};
+    };
+
+    static bool stitchEquirectangularPanoFromCameras(
+        const std::string& out_png_path,
+        const std::vector<PanoCameraView>& cameras,
+        uint32_t width = 2048,
+        uint32_t height = 1024,
+        double* out_coverage_ratio = nullptr);
 };
 
 } // namespace export_bundle
