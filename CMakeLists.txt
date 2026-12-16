@@ -44,6 +44,7 @@ set(AVSLAM_CORE_SOURCES
     src/backend/GicpVerifier.cpp
     src/backend/PoseGraphOptimizer.cpp
     src/backend/GlobalScanRefiner.cpp
+    src/backend/VisualPlaceRecognizer.cpp
     src/quality/QualityMonitor.cpp
     src/storage/ProjectStore.cpp
     src/export/PointCloudExporter.cpp

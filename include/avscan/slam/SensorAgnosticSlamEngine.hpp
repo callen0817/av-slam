@@ -244,6 +244,8 @@ private:
     math::SE3d mono_anchor_kf_pose_{math::SE3d::Identity()};
     bool mono_map_initialized_{false};
     bool mono_imu_gravity_aligned_{false};
+    math::Vec3d mono_gyro_bias_{0.0, 0.0, 0.0};
+    size_t mono_gyro_bias_samples_{0};
     uint64_t mono_next_landmark_id_{1};
     std::vector<MonoLandmark> mono_landmarks_;
     std::vector<MonoKeyframe> mono_keyframes_;

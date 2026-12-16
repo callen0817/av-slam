@@ -2,6 +2,7 @@
 #include "avscan/backend/GlobalScanRefiner.hpp"
 #include "avscan/backend/PoseGraphOptimizer.hpp"
 #include "avscan/backend/ScanContext.hpp"
+#include "avscan/backend/VisualPlaceRecognizer.hpp"
 #include "avscan/calibration/CameraLensCalibrator.hpp"
 #include "avscan/calibration/OnlineAutoCalibrator.hpp"
 #include "avscan/core/DeviceMountProfile.hpp"
@@ -1022,6 +1023,147 @@ bool testMultiCameraSphericalPanoStitcher() {
     return true;
 }
 
+bool testVisualLoopClosureAndPostScanMonoMvs() {
+    // Synthesize a textured architectural wall at x = 2.8 m and a 12-keyframe closed camera loop
+    // where KF 11 physically revisits KF 0 (true offset dy = +0.06 m), with +0.42 m injected odometry drift.
+    const int W = 240, H = 180;
+    core::CameraIntrinsics intr;
+    intr.width = W;
+    intr.height = H;
+    intr.fx = 185.0;
+    intr.fy = 185.0;
+    intr.cx = 120.0;
+    intr.cy = 90.0;
+
+    auto renderWallView = [&](const math::SE3d& T_wc, double ts) -> core::RgbFrame {
+        core::RgbFrame f;
+        f.timestamp_sec = ts;
+        f.intrinsics = intr;
+        f.rgb_bytes.resize(static_cast<size_t>(W * H * 3), 0);
+        f.gray_bytes.resize(static_cast<size_t>(W * H), 0);
+        for (int v = 0; v < H; ++v) {
+            for (int u = 0; u < W; ++u) {
+                const math::Vec3d ray_b = intr.unprojectToFluRay(static_cast<double>(u), static_cast<double>(v));
+                const math::Vec3d ray_w = T_wc.so3 * ray_b;
+                uint8_t r = 30, g = 35, b = 45;
+                if (ray_w.x > 0.05) {
+                    const double t_hit = (2.8 - T_wc.t.x) / ray_w.x;
+                    if (t_hit > 0.25 && t_hit < 12.0) {
+                        const double wy = T_wc.t.y + ray_w.y * t_hit;
+                        const double wz = T_wc.t.z + ray_w.z * t_hit;
+                        const double p1 = std::sin(wy * 9.0) * std::cos(wz * 8.5);
+                        const double p2 = std::sin((wy + wz) * 17.0);
+                        const double checker = ((static_cast<int>(std::floor(wy * 4.0)) +
+                                                 static_cast<int>(std::floor(wz * 4.0))) & 1) ? 0.65 : 0.25;
+                        const double val = std::clamp(0.45 + 0.25 * p1 + 0.15 * p2 + 0.20 * checker, 0.08, 0.96);
+                        r = static_cast<uint8_t>(val * 230.0);
+                        g = static_cast<uint8_t>(std::clamp(val * 195.0 + 25.0 * p1, 10.0, 245.0));
+                        b = static_cast<uint8_t>(std::clamp(val * 170.0 + 30.0 * p2, 10.0, 245.0));
+                    }
+                }
+                const size_t idx = static_cast<size_t>(v * W + u);
+                f.rgb_bytes[idx * 3 + 0] = r;
+                f.rgb_bytes[idx * 3 + 1] = g;
+                f.rgb_bytes[idx * 3 + 2] = b;
+                f.gray_bytes[idx] = static_cast<uint8_t>((77u * r + 150u * g + 29u * b) >> 8);
+            }
+        }
+        return f;
+    };
+
+    // Build ground-truth loop trajectory (out-and-back sideways sweep along Y with slight X arc)
+    const size_t N = 12;
+    std::vector<math::SE3d> gt_poses(N);
+    for (size_t i = 0; i < N; ++i) {
+        const double frac = static_cast<double>(i) / static_cast<double>(N - 1);
+        const double ang = frac * 2.0 * math::kPi;
+        const double tx = 0.20 * (1.0 - std::cos(ang));  // 0 -> 0.40 -> 0
+        const double ty = 0.85 * std::sin(ang) + ((i == N - 1) ? 0.06 : 0.0);
+        const double tz = 0.04 * std::sin(ang * 2.0);
+        gt_poses[i] = math::SE3d(math::SO3d(), math::Vec3d(tx, ty, tz));
+    }
+
+    // Build drifted odometry poses (+0.38 m X, +0.20 m Y drift accumulated linearly by KF 11)
+    backend::PoseGraphOptimizer pgo;
+    std::vector<backend::SavedMonoKeyframeRef> saved_kfs;
+    std::unordered_map<uint64_t, std::vector<core::LidarPointXYZIRT>> local_pts_by_id;
+
+    for (size_t i = 0; i < N; ++i) {
+        const double frac = static_cast<double>(i) / static_cast<double>(N - 1);
+        math::SE3d drifted = gt_poses[i];
+        drifted.t.x += 0.38 * frac;
+        drifted.t.y += 0.20 * frac;
+
+        core::KeyframeSubmap sm;
+        sm.keyframe_id = static_cast<uint64_t>(i + 1);
+        sm.timestamp_sec = static_cast<double>(i) * 0.5;
+        sm.T_world_keyframe = drifted;
+
+        // Populate target KF 0's local 3D wall points (as triangulated during live capture)
+        std::vector<core::LidarPointXYZIRT> lpts;
+        for (int gy = -18; gy <= 18; ++gy) {
+            for (int gz = -14; gz <= 14; ++gz) {
+                const math::Vec3d pw(2.8, gy * 0.08, gz * 0.08);
+                const math::Vec3d pb = gt_poses[i].inverse().transform(pw);
+                core::LidarPointXYZIRT p;
+                p.x = pb.x; p.y = pb.y; p.z = pb.z;
+                p.range_m = static_cast<float>(pb.norm());
+                p.intensity = 200.0f;
+                lpts.push_back(p);
+            }
+        }
+        sm.local_points = lpts;
+        local_pts_by_id[sm.keyframe_id] = lpts;
+        pgo.addKeyframeSubmap(sm);
+
+        backend::SavedMonoKeyframeRef mkf;
+        mkf.keyframe_id = sm.keyframe_id;
+        mkf.timestamp_sec = sm.timestamp_sec;
+        mkf.T_world_kf = drifted;
+        mkf.rgb = renderWallView(gt_poses[i], sm.timestamp_sec);
+        saved_kfs.push_back(std::move(mkf));
+    }
+
+    const double err_before = (pgo.getSubmaps().back().T_world_keyframe.t - gt_poses.back().t).norm();
+
+    auto load_pts = [&](uint64_t id, std::vector<core::LidarPointXYZIRT>& out) -> bool {
+        auto it = local_pts_by_id.find(id);
+        if (it == local_pts_by_id.end()) return false;
+        out = it->second;
+        return !out.empty();
+    };
+    auto update_pts = [&](uint64_t id, const math::SE3d& refined_pose,
+                          const std::vector<core::LidarPointXYZIRT>& new_pts) {
+        local_pts_by_id[id] = new_pts;
+        for (auto& sm : pgo.getMutableSubmaps()) {
+            if (sm.keyframe_id == id) {
+                sm.T_world_keyframe = refined_pose;
+                sm.local_points = new_pts;
+                break;
+            }
+        }
+    };
+
+    backend::MonoPostScanRefineConfig cfg;
+    cfg.min_loop_kf_gap = 8;
+    cfg.min_loop_traveled_dist_m = 1.5;
+    cfg.min_descriptor_similarity = 0.72;
+    cfg.mvs_target_width = 160;
+    cfg.mvs_num_depth_planes = 28;
+    auto rep = backend::VisualPlaceRecognizer::refineMonocularSession(pgo, saved_kfs, load_pts, update_pts, cfg);
+
+    const double err_after = (pgo.getSubmaps().back().T_world_keyframe.t - gt_poses.back().t).norm();
+    if (rep.visual_loops_verified == 0 || err_after >= 0.12 || rep.mvs_keyframes_rebuilt < 6 ||
+        rep.mvs_total_points_generated < 3000) {
+        std::printf("[FAIL] Visual Loop Closure + Post-Scan Mono MVS failed (loops=%zu, err=%.3fm->%.3fm, mvs_kfs=%zu, mvs_pts=%zu)\n",
+                    rep.visual_loops_verified, err_before, err_after, rep.mvs_keyframes_rebuilt, rep.mvs_total_points_generated);
+        return false;
+    }
+    std::printf("[PASS] Visual Loop Closure + Post-Scan Mono MVS (loops=%zu, drift=%.3fm -> %.3fm, rebuilt=%zu kfs / %zu pts in %.1f ms)\n",
+                rep.visual_loops_verified, err_before, err_after, rep.mvs_keyframes_rebuilt, rep.mvs_total_points_generated, rep.elapsed_ms);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1055,6 +1197,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!testMultiCameraSphericalPanoStitcher()) {
+        return 1;
+    }
+    if (!testVisualLoopClosureAndPostScanMonoMvs()) {
         return 1;
     }
 

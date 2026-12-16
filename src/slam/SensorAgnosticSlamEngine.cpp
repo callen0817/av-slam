@@ -39,7 +39,8 @@ static std::vector<GrayImageLevel> build3LevelPyramid(const std::vector<uint8_t>
     std::vector<GrayImageLevel> pyr;
     if (w < 16 || h < 16 || gray.size() < static_cast<size_t>(w * h)) return pyr;
     pyr.push_back({w, h, gray});
-    for (int lvl = 1; lvl < 3; ++lvl) {
+    // 4-level pyramid doubles the coarse capture radius so fast camera pans still track cleanly.
+    for (int lvl = 1; lvl < 4; ++lvl) {
         const auto& prev = pyr.back();
         const int nw = prev.w / 2;
         const int nh = prev.h / 2;
@@ -1015,6 +1016,8 @@ void SensorAgnosticSlamEngine::reset() {
     mono_anchor_kf_pose_ = math::SE3d::Identity();
     mono_map_initialized_ = false;
     mono_imu_gravity_aligned_ = false;
+    mono_gyro_bias_ = {0.0, 0.0, 0.0};
+    mono_gyro_bias_samples_ = 0;
     mono_next_landmark_id_ = 1;
     mono_landmarks_.clear();
     mono_keyframes_.clear();
@@ -1758,11 +1761,20 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
                     mono_imu_gravity_aligned_ = true;
                 }
             }
+            // Online stationary gyro bias estimation (tracks thermal drift when camera is steady)
+            math::Vec3d mean_gyro{0.0, 0.0, 0.0};
+            for (const auto& m : imus) mean_gyro += m.gyro_rads;
+            mean_gyro *= (1.0 / static_cast<double>(imus.size()));
+            if (mean_gyro.norm() < 0.075 && mono_vel_world_.norm() < 0.08) {
+                const double alpha = (mono_gyro_bias_samples_ < 20) ? 0.20 : 0.03;
+                mono_gyro_bias_ = mono_gyro_bias_ * (1.0 - alpha) + mean_gyro * alpha;
+                mono_gyro_bias_samples_++;
+            }
             double prev_t = has_prev_mono_frame_ ? mono_state_.timestamp_sec : imus.front().timestamp_sec;
             for (const auto& m : imus) {
                 double dt = std::clamp(m.timestamp_sec - prev_t, 0.0, 0.05);
                 prev_t = m.timestamp_sec;
-                if (dt > 1e-6) d_rot_body = d_rot_body + m.gyro_rads * dt;
+                if (dt > 1e-6) d_rot_body = d_rot_body + (m.gyro_rads - mono_gyro_bias_) * dt;
             }
         }
 
@@ -2035,13 +2047,38 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
             size_t inl_cnt = 0;
             double mean_err = 1e9;
             math::SE3d T_solved = T_pred;
-            bool pnp_ok = solvePnpSe3Huber(obs, rgb.intrinsics, T_solved, !imus.empty(), inliers, inl_cnt, mean_err);
+            bool used_imu_rot_prior = !imus.empty();
+            bool pnp_ok = solvePnpSe3Huber(obs, rgb.intrinsics, T_solved, used_imu_rot_prior, inliers, inl_cnt, mean_err);
+
+            // Visual-IMU consistency gate (Anti-Fight):
+            // If IMU rotation prior disagrees with visual features (e.g. uncalibrated external IMU axis,
+            // gyro saturation, or timestamp skew), test unconstrained visual PnP and trust vision if strictly cleaner!
+            if (used_imu_rot_prior && obs.size() >= 14 &&
+                (!pnp_ok || mean_err > 2.0 || inl_cnt < (obs.size() * 60) / 100)) {
+                math::SE3d T_free = mono_state_.T_world_body;
+                T_free.t = T_pred.t;
+                std::vector<bool> inl_free_vec;
+                size_t inl_free = 0;
+                double err_free = 1e9;
+                if (solvePnpSe3Huber(obs, rgb.intrinsics, T_free, false, inl_free_vec, inl_free, err_free) &&
+                    inl_free >= 14 && err_free <= 2.5 &&
+                    (!pnp_ok || err_free < mean_err * 0.72 || inl_free >= inl_cnt + 4)) {
+                    T_solved = T_free;
+                    inliers = std::move(inl_free_vec);
+                    inl_cnt = inl_free;
+                    mean_err = err_free;
+                    pnp_ok = true;
+                    used_imu_rot_prior = false;
+                }
+            }
 
             std::vector<MonoKfObs> tracked_kf_obs;
-            if (pnp_ok && inl_cnt >= 8) {
+            double accepted_jump_deg = 0.0;
+            if (pnp_ok && inl_cnt >= 10 && mean_err <= 2.9) {
                 const double jump_m = (T_solved.t - mono_state_.T_world_body.t).norm();
                 const double jump_deg = (mono_state_.T_world_body.so3.inverse() * T_solved.so3).log().norm() * math::kRadToDeg;
                 if (jump_m < 0.65 && jump_deg < 28.0) {
+                    accepted_jump_deg = jump_deg;
                     const math::Vec3d step_w = T_solved.t - mono_state_.T_world_body.t;
                     mono_state_.T_world_body = T_solved;
                     mono_vel_world_ = mono_vel_world_ * 0.5 + (step_w * (1.0 / dt_frame)) * 0.5;
@@ -2050,6 +2087,7 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
                     out_metrics.visual_patch_correspondences = inl_cnt;
                     out_metrics.photometric_rmse = mean_err;
 
+                    const bool crisp_tracking = (inl_cnt >= 12 && mean_err <= 2.5 && jump_deg < 14.0);
                     tracked_kf_obs.reserve(inl_cnt);
                     for (size_t k = 0; k < obs.size(); ++k) {
                         auto& lm = mono_landmarks_[obs[k].lm_idx];
@@ -2059,7 +2097,7 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
                             lm.obs_count++;
                             lm.missed_count = 0;
                             tracked_kf_obs.push_back({lm.id, obs[k].u_obs, obs[k].v_obs});
-                            if (lm.obs_count >= 2) {
+                            if (crisp_tracking && lm.obs_count >= 2) {
                                 emitWorldPoint(lm.pos_world, lm.r, lm.g, lm.b, 220.0f);
                             }
                         } else {
@@ -2069,6 +2107,8 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
                 } else {
                     pnp_ok = false;
                 }
+            } else {
+                pnp_ok = false;
             }
 
             if (!pnp_ok) {
@@ -2108,9 +2148,10 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
                 for (const auto& o : new_kf_triang_obs) tracked_kf_obs.push_back(o);
                 mono_keyframes_.push_back({rgb, mono_state_.T_world_body, rgb.timestamp_sec, std::move(tracked_kf_obs)});
                 if (mono_keyframes_.size() > 12) mono_keyframes_.erase(mono_keyframes_.begin());
-                runLocalBundleAdjustment(!imus.empty());
+                runLocalBundleAdjustment(used_imu_rot_prior);
 
-                if (mono_keyframes_.size() >= 2) {
+                // Anti-spray gate: only emit dense MVS points on crisp, well-tracked keyframes!
+                if (mono_keyframes_.size() >= 2 && inl_cnt >= 14 && mean_err <= 2.3 && accepted_jump_deg < 10.0) {
                     std::vector<MvsKeyframeView> neighbors;
                     neighbors.reserve(mono_keyframes_.size());
                     for (size_t ki = 0; ki + 1 < mono_keyframes_.size(); ++ki) {
