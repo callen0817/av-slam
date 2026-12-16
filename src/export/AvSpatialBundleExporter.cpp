@@ -491,17 +491,20 @@ bool AvSpatialBundleExporter::stitchEquirectangularPanoFromCameras(
                 if (!vv.rgb->intrinsics.projectFluPoint(ray_cam, pu, pv, true)) continue;
                 if (!vv.rgb->intrinsics.isInsideValidMask(pu, pv, 3.0)) continue;
 
-                // Smooth feather weight: higher near optical center, tapering smoothly to 0 at mask/frame edge
+                // Smooth but crisp feather weight (edge^4): closest-to-optical-center camera dominates
+                // so close indoor objects (ceiling fan, wall frames) don't double-expose across seams!
                 double w = 1.0;
                 if (vv.mr > 10.0) {
                     const double dn = std::clamp(std::hypot(pu - vv.mcx, pv - vv.mcy) / vv.mr, 0.0, 1.0);
-                    const double edge = std::max(0.02, 1.0 - dn);
-                    w = edge * edge;
+                    const double edge = std::max(0.01, 1.0 - dn);
+                    const double e2 = edge * edge;
+                    w = e2 * e2;
                 } else {
                     const double ex = std::min(pu, static_cast<double>(vv.cw - 1) - pu) / (0.5 * static_cast<double>(vv.cw));
                     const double ey = std::min(pv, static_cast<double>(vv.ch - 1) - pv) / (0.5 * static_cast<double>(vv.ch));
-                    const double edge = std::clamp(std::min(ex, ey), 0.02, 1.0);
-                    w = edge * edge;
+                    const double edge = std::clamp(std::min(ex, ey), 0.01, 1.0);
+                    const double e2 = edge * edge;
+                    w = e2 * e2;
                 }
 
                 // Bilinear RGB sample

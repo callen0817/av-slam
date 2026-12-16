@@ -206,21 +206,65 @@ bool CameraLensCalibrator::autoCalibrateMultiCamAngles(
         }
     }
 
-    auto sampleGray = [](const core::RgbFrame& f, double u, double v) -> double {
-        const int w = f.intrinsics.width;
-        const int h = f.intrinsics.height;
+    // Precompute local high-pass texture image (gray - local_mean) for each camera so overlap ZNCC
+    // correlates actual horizontal wall/door/TV/frame features rather than the radially symmetric
+    // white-ceiling-above-dark-walls brightness gradient (which previously caused a 50/50 flip between +120/-120 deg!).
+    std::vector<std::vector<float>> hp_maps(N);
+    for (size_t fi = 0; fi < N; ++fi) {
+        const int w = frames[fi].intrinsics.width;
+        const int h = frames[fi].intrinsics.height;
+        const auto& g = frames[fi].gray_bytes;
+        // Integral image for O(1) 17x17 box mean
+        std::vector<double> integ(static_cast<size_t>(w + 1) * static_cast<size_t>(h + 1), 0.0);
+        for (int y = 0; y < h; ++y) {
+            double row_sum = 0.0;
+            const size_t gr = static_cast<size_t>(y) * static_cast<size_t>(w);
+            const size_t ir = static_cast<size_t>(y + 1) * static_cast<size_t>(w + 1);
+            const size_t ip = static_cast<size_t>(y) * static_cast<size_t>(w + 1);
+            for (int x = 0; x < w; ++x) {
+                row_sum += static_cast<double>(g[gr + static_cast<size_t>(x)]);
+                integ[ir + static_cast<size_t>(x + 1)] = integ[ip + static_cast<size_t>(x + 1)] + row_sum;
+            }
+        }
+        auto& hp = hp_maps[fi];
+        hp.resize(static_cast<size_t>(w) * static_cast<size_t>(h), 0.0f);
+        constexpr int kRad = 10;
+        for (int y = 0; y < h; ++y) {
+            const int y0 = std::max(0, y - kRad);
+            const int y1 = std::min(h, y + kRad + 1);
+            const size_t r0 = static_cast<size_t>(y0) * static_cast<size_t>(w + 1);
+            const size_t r1 = static_cast<size_t>(y1) * static_cast<size_t>(w + 1);
+            const size_t out_r = static_cast<size_t>(y) * static_cast<size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                const int x0 = std::max(0, x - kRad);
+                const int x1 = std::min(w, x + kRad + 1);
+                const double area = static_cast<double>((x1 - x0) * (y1 - y0));
+                const double box = integ[r1 + static_cast<size_t>(x1)]
+                                 - integ[r0 + static_cast<size_t>(x1)]
+                                 - integ[r1 + static_cast<size_t>(x0)]
+                                 + integ[r0 + static_cast<size_t>(x0)];
+                hp[out_r + static_cast<size_t>(x)] =
+                    static_cast<float>(static_cast<double>(g[out_r + static_cast<size_t>(x)]) - (box / area));
+            }
+        }
+    }
+
+    auto sampleHp = [&](size_t fi, double u, double v) -> double {
+        const int w = frames[fi].intrinsics.width;
+        const int h = frames[fi].intrinsics.height;
+        const auto& hp = hp_maps[fi];
         const int x0 = std::clamp(static_cast<int>(std::floor(u)), 0, w - 2);
         const int y0 = std::clamp(static_cast<int>(std::floor(v)), 0, h - 2);
         const double fx = std::clamp(u - x0, 0.0, 1.0);
         const double fy = std::clamp(v - y0, 0.0, 1.0);
         const size_t r0 = static_cast<size_t>(y0 * w + x0);
         const size_t r1 = r0 + static_cast<size_t>(w);
-        return (1.0 - fy) * ((1.0 - fx) * f.gray_bytes[r0] + fx * f.gray_bytes[r0 + 1]) +
-               fy * ((1.0 - fx) * f.gray_bytes[r1] + fx * f.gray_bytes[r1 + 1]);
+        return (1.0 - fy) * ((1.0 - fx) * hp[r0] + fx * hp[r0 + 1]) +
+               fy * ((1.0 - fx) * hp[r1] + fx * hp[r1 + 1]);
     };
 
-    // Build a uniform Fibonacci sphere of 1600 unit world directions for fast overlap ZNCC scoring
-    constexpr int kNumRays = 1600;
+    // Build a dense uniform Fibonacci sphere of 3600 unit world directions for sharp high-pass overlap ZNCC
+    constexpr int kNumRays = 3600;
     std::vector<math::Vec3d> sphere_rays;
     sphere_rays.reserve(kNumRays);
     const double golden = math::kPi * (3.0 - std::sqrt(5.0));
@@ -238,39 +282,46 @@ bool CameraLensCalibrator::autoCalibrateMultiCamAngles(
                math::SO3d::exp(math::Vec3d(roll_deg * math::kDegToRad, 0.0, 0.0));
     };
 
-    auto scoreOverlapZncc = [&](const core::RgbFrame& fa, const math::SO3d& R_rig_a,
-                                const core::RgbFrame& fb, const math::SO3d& R_rig_b) -> double {
+    auto scoreOverlapZncc = [&](size_t ia_idx, const math::SO3d& R_rig_a,
+                                size_t ib_idx, const math::SO3d& R_rig_b) -> double {
+        const auto& fa = frames[ia_idx];
+        const auto& fb = frames[ib_idx];
         const math::SO3d R_a_rig = R_rig_a.inverse();
         const math::SO3d R_b_rig = R_rig_b.inverse();
-        double sa = 0.0, sb = 0.0;
-        std::vector<double> va, vb;
-        va.reserve(320);
-        vb.reserve(320);
+        double sw = 0.0, sa = 0.0, sb = 0.0;
+        std::vector<double> va, vb, vw;
+        va.reserve(640);
+        vb.reserve(640);
+        vw.reserve(640);
         for (const auto& rw : sphere_rays) {
             const math::Vec3d ra = R_a_rig * rw;
             const math::Vec3d rb = R_b_rig * rw;
             double ua = 0.0, va_px = 0.0, ub = 0.0, vb_px = 0.0;
             if (!fa.intrinsics.projectFluPoint(ra, ua, va_px, true) ||
-                !fa.intrinsics.isInsideValidMask(ua, va_px, 6.0)) continue;
+                !fa.intrinsics.isInsideValidMask(ua, va_px, 8.0)) continue;
             if (!fb.intrinsics.projectFluPoint(rb, ub, vb_px, true) ||
-                !fb.intrinsics.isInsideValidMask(ub, vb_px, 6.0)) continue;
-            const double ia = sampleGray(fa, ua, va_px);
-            const double ib = sampleGray(fb, ub, vb_px);
-            va.push_back(ia);
-            vb.push_back(ib);
-            sa += ia;
-            sb += ib;
+                !fb.intrinsics.isInsideValidMask(ub, vb_px, 8.0)) continue;
+            // Weight wall/horizon band (|z| < 0.65) 3x higher than zenith ceiling so door/frame/TV edges dominate!
+            const double w_ray = (std::abs(rw.z) < 0.65) ? 3.0 : 1.0;
+            const double ha = sampleHp(ia_idx, ua, va_px);
+            const double hb = sampleHp(ib_idx, ub, vb_px);
+            va.push_back(ha);
+            vb.push_back(hb);
+            vw.push_back(w_ray);
+            sw += w_ray;
+            sa += w_ray * ha;
+            sb += w_ray * hb;
         }
-        if (va.size() < 40) return -1.0;
-        const double ma = sa / static_cast<double>(va.size());
-        const double mb = sb / static_cast<double>(vb.size());
+        if (va.size() < 40 || sw < 1e-3) return -1.0;
+        const double ma = sa / sw;
+        const double mb = sb / sw;
         double num = 0.0, da = 0.0, db = 0.0;
         for (size_t i = 0; i < va.size(); ++i) {
             const double x = va[i] - ma;
             const double y = vb[i] - mb;
-            num += x * y;
-            da += x * x;
-            db += y * y;
+            num += vw[i] * x * y;
+            da += vw[i] * x * x;
+            db += vw[i] * y * y;
         }
         if (da < 1e-3 || db < 1e-3) return -1.0;
         return num / std::sqrt(da * db);
@@ -283,8 +334,8 @@ bool CameraLensCalibrator::autoCalibrateMultiCamAngles(
         double best_pitch_score = -2.0;
         for (double pc : pitch_cands) {
             const math::SO3d R0 = makeCamRot(0.0, pc, 0.0);
-            double s_pos = scoreOverlapZncc(frames[0], R0, frames[1], makeCamRot(0.0, pc, 120.0));
-            double s_neg = scoreOverlapZncc(frames[0], R0, frames[1], makeCamRot(0.0, pc, -120.0));
+            double s_pos = scoreOverlapZncc(0, R0, 1, makeCamRot(0.0, pc, 120.0));
+            double s_neg = scoreOverlapZncc(0, R0, 1, makeCamRot(0.0, pc, -120.0));
             double s_best = std::max(s_pos, s_neg);
             if (prefer_scanar_rtk3_45deg && std::abs(pc + 45.0) < 1.0) s_best += 0.03;
             if (s_best > best_pitch_score) {
@@ -309,45 +360,54 @@ bool CameraLensCalibrator::autoCalibrateMultiCamAngles(
     out_estimates[0].valid = true;
 
     // For a 3-camera 360 rig (e.g. ScanAR-RTK3: 0 / +120 / -120 deg), evaluate the two physical
-    // 120-deg assignments directly (preventing ceiling-brightness aliasing from piling all 3 cams at +/-30 deg!),
-    // including ALL 3 pairwise overlaps (0-1, 0-2, and 1-2), then fine-refine each yaw within +/-12 deg!
+    // 120-deg assignments directly across ALL 3 pairwise overlaps (0-1, 0-2, and 1-2) using high-pass
+    // wall-weighted ZNCC, then jointly fine-refine each yaw within +/-12 deg!
     if (N == 3) {
         const double score_pos_neg =
-            scoreOverlapZncc(frames[0], R0, frames[1], makeCamRot(0.0, best_pitch_deg,  120.0)) +
-            scoreOverlapZncc(frames[0], R0, frames[2], makeCamRot(0.0, best_pitch_deg, -120.0)) +
-            scoreOverlapZncc(frames[1], makeCamRot(0.0, best_pitch_deg,  120.0),
-                             frames[2], makeCamRot(0.0, best_pitch_deg, -120.0));
+            scoreOverlapZncc(0, R0, 1, makeCamRot(0.0, best_pitch_deg,  120.0)) +
+            scoreOverlapZncc(0, R0, 2, makeCamRot(0.0, best_pitch_deg, -120.0)) +
+            scoreOverlapZncc(1, makeCamRot(0.0, best_pitch_deg,  120.0),
+                             2, makeCamRot(0.0, best_pitch_deg, -120.0));
         const double score_neg_pos =
-            scoreOverlapZncc(frames[0], R0, frames[1], makeCamRot(0.0, best_pitch_deg, -120.0)) +
-            scoreOverlapZncc(frames[0], R0, frames[2], makeCamRot(0.0, best_pitch_deg,  120.0)) +
-            scoreOverlapZncc(frames[1], makeCamRot(0.0, best_pitch_deg, -120.0),
-                             frames[2], makeCamRot(0.0, best_pitch_deg,  120.0));
+            scoreOverlapZncc(0, R0, 1, makeCamRot(0.0, best_pitch_deg, -120.0)) +
+            scoreOverlapZncc(0, R0, 2, makeCamRot(0.0, best_pitch_deg,  120.0)) +
+            scoreOverlapZncc(1, makeCamRot(0.0, best_pitch_deg, -120.0),
+                             2, makeCamRot(0.0, best_pitch_deg,  120.0));
 
-        const double init_yaw[3] = {
+        double refined_yaw[3] = {
             0.0,
             (score_pos_neg >= score_neg_pos) ? 120.0 : -120.0,
             (score_pos_neg >= score_neg_pos) ? -120.0 : 120.0
         };
+        double refined_sc[3] = {1.0, 0.0, 0.0};
         for (size_t j = 1; j < 3; ++j) {
-            double best_yaw = init_yaw[j];
-            double best_sc = -2.0;
-            for (int dy = -12; dy <= 12; dy += 3) {
-                const double cand_y = init_yaw[j] + static_cast<double>(dy);
-                const double sc = scoreOverlapZncc(frames[0], R0, frames[j], makeCamRot(0.0, best_pitch_deg, cand_y));
+            const size_t other = (j == 1) ? 2 : 1;
+            const math::SO3d R_other = makeCamRot(0.0, best_pitch_deg, refined_yaw[other]);
+            double best_yaw = refined_yaw[j];
+            double best_sc = -4.0;
+            for (int dy = -12; dy <= 12; dy += 2) {
+                const double cand_y = refined_yaw[j] + static_cast<double>(dy);
+                const math::SO3d R_cand = makeCamRot(0.0, best_pitch_deg, cand_y);
+                const double sc = 0.5 * (scoreOverlapZncc(0, R0, j, R_cand) +
+                                         scoreOverlapZncc(other, R_other, j, R_cand));
                 if (sc > best_sc) {
                     best_sc = sc;
                     best_yaw = cand_y;
                 }
             }
-            const double yrad = best_yaw * math::kDegToRad;
+            refined_yaw[j] = best_yaw;
+            refined_sc[j] = best_sc;
+        }
+        for (size_t j = 1; j < 3; ++j) {
+            const double yrad = refined_yaw[j] * math::kDegToRad;
             out_estimates[j].cam_index = j;
             out_estimates[j].roll_deg = 0.0;
             out_estimates[j].pitch_deg = best_pitch_deg;
-            out_estimates[j].yaw_deg = best_yaw;
+            out_estimates[j].yaw_deg = refined_yaw[j];
             out_estimates[j].tx_m = 0.072 * std::cos(yrad);
             out_estimates[j].ty_m = 0.072 * std::sin(yrad);
             out_estimates[j].tz_m = -0.061;
-            out_estimates[j].overlap_zncc = best_sc;
+            out_estimates[j].overlap_zncc = refined_sc[j];
             out_estimates[j].valid = true;
         }
         return true;
@@ -359,7 +419,7 @@ bool CameraLensCalibrator::autoCalibrateMultiCamAngles(
         double best_sc = -2.0;
         for (int yd = -180; yd < 180; yd += 15) {
             if (std::abs(yd) < 60) continue;
-            const double sc = scoreOverlapZncc(frames[0], R0, frames[j], makeCamRot(0.0, best_pitch_deg, static_cast<double>(yd)));
+            const double sc = scoreOverlapZncc(0, R0, j, makeCamRot(0.0, best_pitch_deg, static_cast<double>(yd)));
             if (sc > best_sc) {
                 best_sc = sc;
                 best_yaw = static_cast<double>(yd);
@@ -368,7 +428,7 @@ bool CameraLensCalibrator::autoCalibrateMultiCamAngles(
         const double coarse_y = best_yaw;
         for (int dy = -12; dy <= 12; dy += 3) {
             const double cand_y = coarse_y + static_cast<double>(dy);
-            const double sc = scoreOverlapZncc(frames[0], R0, frames[j], makeCamRot(0.0, best_pitch_deg, cand_y));
+            const double sc = scoreOverlapZncc(0, R0, j, makeCamRot(0.0, best_pitch_deg, cand_y));
             if (sc > best_sc) {
                 best_sc = sc;
                 best_yaw = cand_y;
