@@ -1164,6 +1164,119 @@ bool testVisualLoopClosureAndPostScanMonoMvs() {
     return true;
 }
 
+bool testRgbdMetricPnpFlatWallAndBadImuWatchdog() {
+    // Pillar 1 + Pillar 4 end-to-end verification:
+    // Narrow-FOV RGB-D camera (Orbbec 336L style) sliding sideways + pitching up while facing a SINGLE
+    // flat textured wall (x = 2.6 m — geometrically degenerate for pure depth ICP!) with a deliberately
+    // corrupted/inverted IMU gyro injected! Must stay upright & accurately tracked without flipping!
+    slam::SensorAgnosticSlamEngine engine;
+    auto rig = sensors::GenericSensorRigConfig::presetAppleArkitDepth();
+    rig.T_imu_lidar = math::SE3d::Identity();
+    engine.setSensorRigConfig(rig);
+
+    const int W = 240, H = 180;
+    core::CameraIntrinsics intr;
+    intr.width = W; intr.height = H;
+    intr.fx = 185.0; intr.fy = 185.0;
+    intr.cx = 120.0; intr.cy = 90.0;
+
+    auto synthRgbd = [&](const math::SE3d& T_wc, double ts,
+                         core::RgbFrame& out_rgb, sensors::DepthFrame& out_depth) {
+        out_rgb = core::RgbFrame{};
+        out_rgb.timestamp_sec = ts;
+        out_rgb.intrinsics = intr;
+        out_rgb.rgb_bytes.resize(static_cast<size_t>(W * H * 3), 0);
+        out_rgb.gray_bytes.resize(static_cast<size_t>(W * H), 0);
+
+        out_depth = sensors::DepthFrame{};
+        out_depth.timestamp_sec = ts;
+        out_depth.width = W;
+        out_depth.height = H;
+        out_depth.intrinsics = intr;
+        out_depth.provider_type = sensors::DepthProviderType::STEREO_CAMERA;
+        out_depth.measurement_class = sensors::DepthMeasurementClass::MEASURED;
+        out_depth.units = sensors::DepthUnits::METERS;
+        out_depth.depth_data.assign(static_cast<size_t>(W * H), 0.0f);
+
+        for (int v = 0; v < H; ++v) {
+            for (int u = 0; u < W; ++u) {
+                const math::Vec3d ray_b = intr.unprojectToFluRay(static_cast<double>(u), static_cast<double>(v));
+                const math::Vec3d ray_w = T_wc.so3 * ray_b;
+                uint8_t r = 35, g = 45, b = 55;
+                if (ray_w.x > 0.08) {
+                    const double t_hit = (2.6 - T_wc.t.x) / ray_w.x;
+                    if (t_hit > 0.30 && t_hit < 6.0) {
+                        const math::Vec3d p_b = ray_b * t_hit;
+                        const double wy = T_wc.t.y + ray_w.y * t_hit;
+                        const double wz = T_wc.t.z + ray_w.z * t_hit;
+                        const double checker = ((static_cast<int>(std::floor(wy * 5.0)) +
+                                                 static_cast<int>(std::floor(wz * 5.0))) & 1) ? 0.65 : 0.20;
+                        const double tex = 0.25 + 0.20 * std::sin(wy * 11.0) * std::cos(wz * 10.0) +
+                                           0.15 * std::sin((wy - wz) * 19.0) + 0.45 * checker;
+                        const double val = std::clamp(tex, 0.08, 0.96);
+                        r = static_cast<uint8_t>(val * 225.0);
+                        g = static_cast<uint8_t>(val * 215.0);
+                        b = static_cast<uint8_t>(val * 235.0);
+                        out_depth.depth_data[static_cast<size_t>(v * W + u)] = static_cast<float>(p_b.x);
+                    }
+                }
+                const size_t idx = static_cast<size_t>(v * W + u);
+                out_rgb.rgb_bytes[idx * 3 + 0] = r;
+                out_rgb.rgb_bytes[idx * 3 + 1] = g;
+                out_rgb.rgb_bytes[idx * 3 + 2] = b;
+                out_rgb.gray_bytes[idx] = static_cast<uint8_t>((77u * r + 150u * g + 29u * b) >> 8);
+            }
+        }
+    };
+
+    math::SE3d gt_final = math::SE3d::Identity();
+    size_t visual_updates = 0;
+    for (int f = 0; f < 14; ++f) {
+        const double ts = 1.0 + f * 0.1;
+        // Frames 0..3: stationary IMU gravity init; Frames 4..13: sideways slide + pitch up + BAD IMU spike!
+        const int mstep = std::max(0, f - 3);
+        const double ty = mstep * 0.055;
+        const double pitch_rad = -mstep * (1.2 * math::kDegToRad);
+        const math::SE3d T_gt(math::SO3d::exp(math::Vec3d(0.0, pitch_rad, 0.0)), math::Vec3d(0.0, ty, 0.0));
+        gt_final = T_gt;
+
+        slam::UniversalSensorBundle ub;
+        ub.sequence_id = static_cast<uint64_t>(f + 1);
+        ub.timestamp_sec = ts;
+        core::RgbFrame rgb;
+        sensors::DepthFrame depth;
+        synthRgbd(T_gt, ts, rgb, depth);
+        ub.rgb_frame = std::move(rgb);
+        ub.depth_frame = std::move(depth);
+
+        // Inject deliberately WRONG/conflicting IMU gyro (+2.2, +1.8, -2.5 rad/s spike!) after warmup
+        for (int k = 0; k < 5; ++k) {
+            core::ImuMeasurement im;
+            im.timestamp_sec = ts - 0.08 + k * 0.02;
+            im.accel_mps2 = math::Vec3d(0.0, 0.0, 9.80665);
+            im.gyro_rads = (f >= 5) ? math::Vec3d(2.2, 1.8, -2.5) : math::Vec3d(0.0, 0.0, 0.0);
+            ub.imu_measurements.push_back(im);
+        }
+
+        core::LidarFrame body_f, world_f;
+        slam::EstimatorMetrics m;
+        engine.processUniversalBundle(ub, body_f, world_f, m);
+        if (m.visual_update_applied) visual_updates++;
+    }
+
+    const math::SE3d est = engine.getCurrentState().T_world_body;
+    const double pos_err = (est.t - gt_final.t).norm();
+    const double rot_err_deg = (est.so3.inverse() * gt_final.so3).log().norm() * math::kRadToDeg;
+    if (visual_updates < 5 || pos_err > 0.25 || rot_err_deg > 12.0) {
+        std::printf("[FAIL] RGB-D Metric PnP + Bad-IMU Watchdog failed (vis_upd=%zu, pos_err=%.3fm, rot_err=%.2f deg)\n",
+                    visual_updates, pos_err, rot_err_deg);
+        return false;
+    }
+    std::printf("[PASS] RGB-D Metric PnP (Flat Wall) + Bad-IMU Watchdog (vis_upd=%zu, pos_err=%.3fm, rot_err=%.2f deg)\n",
+                visual_updates, pos_err, rot_err_deg);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1200,6 +1313,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!testVisualLoopClosureAndPostScanMonoMvs()) {
+        return 1;
+    }
+    if (!testRgbdMetricPnpFlatWallAndBadImuWatchdog()) {
         return 1;
     }
 

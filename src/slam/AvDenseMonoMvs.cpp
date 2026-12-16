@@ -536,6 +536,19 @@ bool AvDenseMonoMvs::reconstructDenseFrame(
                 continue;
             }
 
+            // Pillar 5 Photometric Uniqueness Gate:
+            // Reject ambiguous/repetitive-texture matches where a distant depth hypothesis scores nearly as high
+            // as the peak (eliminates sprayed/fuzzy depth edges on blank walls while preserving crisp planes!).
+            float second_non_adj = -2.0f;
+            for (int j = 0; j < 2 * kFineHalfSpan + 1; ++j) {
+                if (std::abs(j - best_k) >= 2 && fscores[j] > second_non_adj) {
+                    second_non_adj = fscores[j];
+                }
+            }
+            if (second_non_adj > -1.5f && best_sc < 0.90f && (best_sc - second_non_adj) < 0.035f) {
+                continue;
+            }
+
             float refined_rho = frhos[best_k];
             if (best_k > 0 && best_k < 2 * kFineHalfSpan) {
                 const float sl = fscores[best_k - 1];

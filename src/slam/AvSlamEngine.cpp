@@ -39,6 +39,19 @@ void AvSlamEngine::setSensorRigConfig(const sensors::GenericSensorRigConfig& rig
     config_.front_end_filters.self_mask_max_m = rig.noise.self_mask_max_m;
     config_.front_end_filters.enable_flying_pixel_filter = rig.is_ring_ordered;
     config_.map_config.range_noise_sigma_m = rig.noise.range_noise_sigma_m;
+    // Sensor-adaptive surfel resolution: sharp 0.10 m / 0.24 m indoor surfels for short-range RGB-D
+    // (Orbbec 336L, Apple LiDAR, VITURE) vs 0.38 m / 0.76 m for long-range 360 LiDAR (Airy, Ouster, Mid-360).
+    if (rig.noise.max_valid_range_m <= 12.0) {
+        config_.map_config.fine_voxel_m = 0.10;
+        config_.map_config.coarse_voxel_m = 0.24;
+        config_.initial_corr_dist_m = 0.24;
+        config_.refined_corr_dist_m = 0.10;
+    } else {
+        config_.map_config.fine_voxel_m = 0.38;
+        config_.map_config.coarse_voxel_m = 0.76;
+        config_.initial_corr_dist_m = 0.45;
+        config_.refined_corr_dist_m = 0.22;
+    }
     surfel_map_.setConfig(config_.map_config);
     // If an external sensor delivers a late DIFOP/calibration packet shifting T_imu_lidar > 5 deg during startup,
     // flush stale pre-calibration surfels so they never twist early tracking!
@@ -94,6 +107,7 @@ void AvSlamEngine::reset() {
     init_imu_accum_.clear();
     has_last_imu_ = false;
     imu_gravity_initialized_ = false;
+    imu_conflict_streak_ = 0;
     preintegrator_.setAccelScale(1.0);
     trajectory_.clear();
     recent_pose_history_.clear();
@@ -1225,6 +1239,28 @@ bool AvSlamEngine::processSingleSweep(const sync::SyncBundle& bundle,
     }
     solveJointMapOptimization(feats_body, preint, pyr_ptr, patches_ptr, out_metrics);
     const auto t_solve_1 = std::chrono::steady_clock::now();
+
+    // Universal IMU-vs-Geometry Consistency Watchdog:
+    // If geometric ICP converged cleanly but disagrees with IMU-predicted rotation by > 12 deg
+    // for 3+ consecutive frames (wrong axis, uncalibrated external IMU, shock), dampen velocity
+    // and loosen IMU covariance so a bad IMU can NEVER flip the map upside down!
+    if (imu_gravity_initialized_ && !active_imus.empty() &&
+        !out_metrics.is_degenerate && out_metrics.geometric_rmse_m < 0.06) {
+        const double imu_vs_geom_deg =
+            (T_wb_prop_end.so3.inverse() * state_.T_world_body.so3).log().norm() * math::kRadToDeg;
+        if (imu_vs_geom_deg > 12.0) {
+            imu_conflict_streak_++;
+            if (imu_conflict_streak_ >= 3) {
+                state_.velocity_mps *= 0.25;
+                for (int i = 0; i < 3; ++i) {
+                    P_(i + 0, i + 0) = std::max(P_(i + 0, i + 0), 0.05);
+                    P_(i + 6, i + 6) = std::max(P_(i + 6, i + 6), 0.25);
+                }
+            }
+        } else {
+            imu_conflict_streak_ = 0;
+        }
+    }
 
     // Gentle stationary ZUPT velocity damping to prevent micro-drift while holding rig steady
     if (bundle.imu_measurements.size() >= 4 && state_.velocity_mps.norm() < 0.25) {

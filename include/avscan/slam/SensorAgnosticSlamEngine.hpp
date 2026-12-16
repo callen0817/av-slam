@@ -200,6 +200,8 @@ private:
         double last_u{0.0};
         double last_v{0.0};
         bool active{true};
+        std::array<float, 49> patch_7x7{};
+        bool has_patch{false};
     };
 
     struct MonoKfObs {
@@ -260,10 +262,13 @@ private:
     bool has_prev_ext_vio_{false};
     math::SE3d prev_ext_vio_pose_{math::SE3d::Identity()};
 
-    // Optical-flow rotation prior for IMU-less Depth-only mode
+    // Optical-flow rotation prior & RGB-D metric PnP state for narrow-FOV depth cameras (336L / Apple LiDAR)
     bool has_prev_depth_rgb_{false};
     core::RgbFrame prev_depth_rgb_{};
     double last_depth_rgb_ts_{0.0};
+    bool has_prev_rgbd_{false};
+    core::RgbFrame prev_rgbd_rgb_{};
+    sensors::DepthFrame prev_rgbd_depth_{};
 
     // Geodetic ENU per-receiver anchor offsets (auto-compensates lever arms between uINS-3 & IMX-5!)
     bool has_gnss_anchor_{false};

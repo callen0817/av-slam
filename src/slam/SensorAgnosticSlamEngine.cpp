@@ -968,6 +968,185 @@ static bool solvePnpSe3Huber(const std::vector<PnpObservation>& obs,
     return true;
 }
 
+// Clean-room 7x7 zero-mean unit-norm patch extraction & ZNCC re-projection matcher
+// Enables local-map 3D landmark re-lock after panning away to ceilings/floors and back!
+static bool extractNormalizedPatch7x7(const GrayImageLevel& img, double cx, double cy,
+                                      std::array<float, 49>& out_patch) {
+    if (cx < 4.0 || cy < 4.0 || cx >= img.w - 4.0 || cy >= img.h - 4.0) return false;
+    float mean = 0.0f;
+    int idx = 0;
+    for (int dy = -3; dy <= 3; ++dy) {
+        for (int dx = -3; dx <= 3; ++dx, ++idx) {
+            const float v = static_cast<float>(sampleGrayBilinear(img.data, img.w, img.h, cx + dx, cy + dy));
+            out_patch[static_cast<size_t>(idx)] = v;
+            mean += v;
+        }
+    }
+    mean *= (1.0f / 49.0f);
+    float sq = 0.0f;
+    for (float& v : out_patch) {
+        v -= mean;
+        sq += v * v;
+    }
+    if (sq < 120.0f) return false;  // Reject flat textureless patches
+    const float inv_n = 1.0f / std::sqrt(sq);
+    for (float& v : out_patch) v *= inv_n;
+    return true;
+}
+
+static bool matchLocalMapPatch7x7(const GrayImageLevel& img,
+                                  const std::array<float, 49>& ref_patch,
+                                  double pred_u, double pred_v,
+                                  int search_radius_px,
+                                  double min_zncc,
+                                  double& out_u, double& out_v) {
+    const int r = std::clamp(search_radius_px, 4, 16);
+    if (pred_u < r + 4.0 || pred_v < r + 4.0 ||
+        pred_u >= img.w - r - 4.0 || pred_v >= img.h - r - 4.0) {
+        return false;
+    }
+    auto evalAt = [&](double u, double v) -> float {
+        float p[49];
+        float mean = 0.0f;
+        int idx = 0;
+        for (int dy = -3; dy <= 3; ++dy) {
+            for (int dx = -3; dx <= 3; ++dx, ++idx) {
+                const float val = static_cast<float>(sampleGrayBilinear(img.data, img.w, img.h, u + dx, v + dy));
+                p[idx] = val;
+                mean += val;
+            }
+        }
+        mean *= (1.0f / 49.0f);
+        float sq = 0.0f;
+        float dot = 0.0f;
+        for (int k = 0; k < 49; ++k) {
+            const float d = p[k] - mean;
+            sq += d * d;
+            dot += ref_patch[static_cast<size_t>(k)] * d;
+        }
+        if (sq < 100.0f) return -1.0f;
+        return dot / std::sqrt(sq);
+    };
+
+    float best_zncc = -1.0f;
+    double best_u = pred_u;
+    double best_v = pred_v;
+    // Coarse stride-2 search
+    for (int dy = -r; dy <= r; dy += 2) {
+        for (int dx = -r; dx <= r; dx += 2) {
+            const float z = evalAt(pred_u + dx, pred_v + dy);
+            if (z > best_zncc) {
+                best_zncc = z;
+                best_u = pred_u + dx;
+                best_v = pred_v + dy;
+            }
+        }
+    }
+    // 1-px refinement around best coarse hit
+    const double cu = best_u, cv = best_v;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            const float z = evalAt(cu + dx, cv + dy);
+            if (z > best_zncc) {
+                best_zncc = z;
+                best_u = cu + dx;
+                best_v = cv + dy;
+            }
+        }
+    }
+    if (best_zncc < static_cast<float>(min_zncc)) return false;
+    out_u = best_u;
+    out_v = best_v;
+    return true;
+}
+
+// Clean-room Tightly-Coupled RGB-D Metric Feature PnP (locks all 6-DOF on flat ceilings/walls/floors!)
+static bool estimateRgbdMetricDeltaPnp(const core::RgbFrame& prev_rgb,
+                                       const sensors::DepthFrame& prev_depth,
+                                       const core::RgbFrame& cur_rgb,
+                                       const math::SO3d* opt_R_cur_prev_prior,
+                                       math::SE3d& out_dT_prev_cur,
+                                       size_t& out_inliers,
+                                       double& out_mean_err_px) {
+    out_inliers = 0;
+    out_mean_err_px = 1e9;
+    if (!prev_depth.valid()) return false;
+    const int w = prev_rgb.intrinsics.width;
+    const int h = prev_rgb.intrinsics.height;
+    if (w < 64 || h < 48 || cur_rgb.intrinsics.width != w || cur_rgb.intrinsics.height != h) return false;
+    if (prev_rgb.gray_bytes.size() < static_cast<size_t>(w * h) ||
+        cur_rgb.gray_bytes.size() < static_cast<size_t>(w * h)) {
+        return false;
+    }
+
+    auto solveWithPrior = [&](const math::SO3d* prior,
+                              math::SE3d& dT_out,
+                              size_t& inl_out,
+                              double& err_out) -> bool {
+        auto tracks = trackSparseFeaturesLK(prev_rgb, cur_rgb, prior);
+        if (tracks.size() < 14) return false;
+
+        const int dw = prev_depth.width;
+        const int dh = prev_depth.height;
+        const double sx = static_cast<double>(dw) / static_cast<double>(w);
+        const double sy = static_cast<double>(dh) / static_cast<double>(h);
+
+        std::vector<PnpObservation> obs;
+        obs.reserve(tracks.size());
+        for (size_t i = 0; i < tracks.size(); ++i) {
+            const auto& tr = tracks[i];
+            const int du = std::clamp(static_cast<int>(std::round(tr.u0 * sx)), 1, std::max(1, dw - 2));
+            const int dv = std::clamp(static_cast<int>(std::round(tr.v0 * sy)), 1, std::max(1, dh - 2));
+            float dvals[9];
+            int dn = 0;
+            for (int oy = -1; oy <= 1; ++oy) {
+                for (int ox = -1; ox <= 1; ++ox) {
+                    const float z = prev_depth.sampleMetricDepthMeters(du + ox, dv + oy);
+                    if (std::isfinite(z) && z >= 0.25f && z <= 4.80f) dvals[dn++] = z;
+                }
+            }
+            if (dn < 5) continue;
+            std::nth_element(dvals, dvals + dn / 2, dvals + dn);
+            const double z_m = static_cast<double>(dvals[dn / 2]);
+
+            const math::Vec3d ray0 = prev_rgb.intrinsics.unprojectToFluRay(tr.u0, tr.v0);
+            if (ray0.x <= 0.15) continue;
+            const math::Vec3d p_prev = ray0 * (z_m / ray0.x);
+            obs.push_back({i, p_prev, tr.u1, tr.v1});
+        }
+        if (obs.size() < 14) return false;
+
+        math::SE3d T_prev_cur = math::SE3d::Identity();
+        if (prior) T_prev_cur.so3 = prior->inverse();
+        std::vector<bool> inliers;
+        if (!solvePnpSe3Huber(obs, cur_rgb.intrinsics, T_prev_cur, false, inliers, inl_out, err_out)) {
+            return false;
+        }
+        dT_out = T_prev_cur;
+        dT_out.so3.normalize();
+        return true;
+    };
+
+    // Always solve pure unbiased 4-level LK FIRST so a corrupted/conflicting IMU can NEVER
+    // bias visual feature matching (e.g. aliasing onto adjacent tiles/bricks)!
+    // Only fall back to opt_R_cur_prev_prior for extreme fast spins (> 18 deg/frame) where unbiased LK drops < 18 inliers.
+    bool ok = solveWithPrior(nullptr, out_dT_prev_cur, out_inliers, out_mean_err_px);
+    if (opt_R_cur_prev_prior && (!ok || out_inliers < 18 || out_mean_err_px > 2.2)) {
+        math::SE3d dT_imu;
+        size_t inl_imu = 0;
+        double err_imu = 1e9;
+        if (solveWithPrior(opt_R_cur_prev_prior, dT_imu, inl_imu, err_imu) &&
+            (!ok || inl_imu > out_inliers + 4 || (inl_imu >= out_inliers && err_imu < out_mean_err_px * 0.8))) {
+            out_dT_prev_cur = dT_imu;
+            out_inliers = inl_imu;
+            out_mean_err_px = err_imu;
+            ok = true;
+        }
+    }
+    return ok;
+}
+
 }  // namespace
 
 SensorAgnosticSlamEngine::SensorAgnosticSlamEngine(const AvSlamConfig& config)
@@ -1032,6 +1211,9 @@ void SensorAgnosticSlamEngine::reset() {
     has_prev_depth_rgb_ = false;
     prev_depth_rgb_ = core::RgbFrame{};
     last_depth_rgb_ts_ = 0.0;
+    has_prev_rgbd_ = false;
+    prev_rgbd_rgb_ = core::RgbFrame{};
+    prev_rgbd_depth_ = sensors::DepthFrame{};
     has_gnss_anchor_ = false;
     gnss_world_offset_m_ = {0.0, 0.0, 0.0};
     gnss_source_offsets_.clear();
@@ -1607,7 +1789,7 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
             sampleColor(tr.u1, tr.v1, r, g, b);
             emitWorldPoint(pw, r, g, b, 200.0f);
 
-            if (also_add_landmarks && mono_landmarks_.size() < 420) {
+            if (also_add_landmarks && mono_landmarks_.size() < 550) {
                 bool near_existing = false;
                 for (const auto& lm : mono_landmarks_) {
                     if (lm.active && std::hypot(lm.last_u - tr.u1, lm.last_v - tr.v1) < 10.0) {
@@ -1625,6 +1807,13 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
                     lm.last_u = tr.u1;
                     lm.last_v = tr.v1;
                     lm.active = true;
+                    // Store 7x7 normalized patch at working <=320px resolution for local-map re-projection!
+                    std::vector<uint8_t> g_ds;
+                    int w_ds_p = w, h_ds_p = h, ds_p = 1;
+                    downsampleGrayForTracking(rgb.gray_bytes, w, h, 320, g_ds, w_ds_p, h_ds_p, ds_p);
+                    GrayImageLevel lvl0{w_ds_p, h_ds_p, std::move(g_ds)};
+                    lm.has_patch = extractNormalizedPatch7x7(
+                        lvl0, tr.u1 / static_cast<double>(ds_p), tr.v1 / static_cast<double>(ds_p), lm.patch_7x7);
                     mono_landmarks_.push_back(lm);
                     kf.obs.push_back({lm.id, tr.u0, tr.v0});
                     new_kf_triang_obs.push_back({lm.id, tr.u1, tr.v1});
@@ -2010,36 +2199,54 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
             const math::SE3d T_bw_pred = T_pred.inverse();
 
             if (!pyr0.empty() && !pyr1.empty()) {
+                size_t relocked_cnt = 0;
                 for (size_t i = 0; i < mono_landmarks_.size(); ++i) {
                     auto& lm = mono_landmarks_[i];
-                    if (!lm.active) continue;
-                    const double lu0 = lm.last_u * inv_ds_t;
-                    const double lv0 = lm.last_v * inv_ds_t;
-                    double init_u = lu0;
-                    double init_v = lv0;
-                    double pu_p = 0.0, pv_p = 0.0;
-                    if (rgb.intrinsics.projectFluPoint(T_bw_pred.transform(lm.pos_world), pu_p, pv_p, true) &&
-                        rgb.intrinsics.isInsideValidMask(pu_p, pv_p, 5.0)) {
-                        init_u = pu_p * inv_ds_t;
-                        init_v = pv_p * inv_ds_t;
+                    if (lm.active) {
+                        const double lu0 = lm.last_u * inv_ds_t;
+                        const double lv0 = lm.last_v * inv_ds_t;
+                        double init_u = lu0;
+                        double init_v = lv0;
+                        double pu_p = 0.0, pv_p = 0.0;
+                        if (rgb.intrinsics.projectFluPoint(T_bw_pred.transform(lm.pos_world), pu_p, pv_p, true) &&
+                            rgb.intrinsics.isInsideValidMask(pu_p, pv_p, 5.0)) {
+                            init_u = pu_p * inv_ds_t;
+                            init_v = pv_p * inv_ds_t;
+                        }
+                        double u1 = 0.0, v1 = 0.0;
+                        if (!trackPointPyramidalLK(pyr0, pyr1, lu0, lv0, u1, v1, init_u, init_v)) {
+                            lm.missed_count++;
+                            continue;
+                        }
+                        if (!rgb.intrinsics.isInsideValidMask(u1 * ds_t, v1 * ds_t, 5.0) ||
+                            std::hypot(u1 - lu0, v1 - lv0) > max_flow) {
+                            lm.missed_count++;
+                            continue;
+                        }
+                        double ub = 0.0, vb = 0.0;
+                        if (!trackPointPyramidalLK(pyr1, pyr0, u1, v1, ub, vb, lu0, lv0) ||
+                            std::hypot(ub - lu0, vb - lv0) > 1.75) {
+                            lm.missed_count++;
+                            continue;
+                        }
+                        obs.push_back({i, lm.pos_world, u1 * ds_t, v1 * ds_t});
+                    } else if (lm.has_patch && lm.obs_count >= 2 && relocked_cnt < 45) {
+                        // Local-Map Re-Projection & 7x7 ZNCC Patch Matching:
+                        // Re-locks dormant landmarks when panning back from ceilings/floors/turns!
+                        double pu_p = 0.0, pv_p = 0.0;
+                        if (rgb.intrinsics.projectFluPoint(T_bw_pred.transform(lm.pos_world), pu_p, pv_p, true) &&
+                            rgb.intrinsics.isInsideValidMask(pu_p, pv_p, 8.0)) {
+                            double mu = 0.0, mv = 0.0;
+                            if (matchLocalMapPatch7x7(pyr1[0], lm.patch_7x7,
+                                                      pu_p * inv_ds_t, pv_p * inv_ds_t,
+                                                      10, 0.78, mu, mv)) {
+                                lm.active = true;
+                                lm.missed_count = 0;
+                                obs.push_back({i, lm.pos_world, mu * ds_t, mv * ds_t});
+                                relocked_cnt++;
+                            }
+                        }
                     }
-                    double u1 = 0.0, v1 = 0.0;
-                    if (!trackPointPyramidalLK(pyr0, pyr1, lu0, lv0, u1, v1, init_u, init_v)) {
-                        lm.missed_count++;
-                        continue;
-                    }
-                    if (!rgb.intrinsics.isInsideValidMask(u1 * ds_t, v1 * ds_t, 5.0) ||
-                        std::hypot(u1 - lu0, v1 - lv0) > max_flow) {
-                        lm.missed_count++;
-                        continue;
-                    }
-                    double ub = 0.0, vb = 0.0;
-                    if (!trackPointPyramidalLK(pyr1, pyr0, u1, v1, ub, vb, lu0, lv0) ||
-                        std::hypot(ub - lu0, vb - lv0) > 1.75) {
-                        lm.missed_count++;
-                        continue;
-                    }
-                    obs.push_back({i, lm.pos_world, u1 * ds_t, v1 * ds_t});
                 }
             }
 
@@ -2145,17 +2352,20 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
                 }
             }
 
-            // Prune stale landmarks that fell out of view
+            // Mark out-of-view landmarks dormant (keep well-observed landmarks in local map for re-lock!)
             size_t active_lms = 0;
             for (auto& lm : mono_landmarks_) {
                 if (lm.missed_count >= 3) lm.active = false;
                 if (lm.active) active_lms++;
             }
-            if (mono_landmarks_.size() > 350) {
+            if (mono_landmarks_.size() > 520) {
                 mono_landmarks_.erase(
                     std::remove_if(mono_landmarks_.begin(), mono_landmarks_.end(),
-                                   [](const MonoLandmark& l) { return !l.active; }),
+                                   [](const MonoLandmark& l) { return !l.active && (!l.has_patch || l.obs_count < 3); }),
                     mono_landmarks_.end());
+                if (mono_landmarks_.size() > 520) {
+                    mono_landmarks_.erase(mono_landmarks_.begin(), mono_landmarks_.begin() + (mono_landmarks_.size() - 480));
+                }
             }
 
             // Replenish landmarks via multi-view triangulation on new keyframes or low active count
@@ -2482,7 +2692,89 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
             }
         }
 
+        // Tightly-Coupled RGB-D Metric Feature PnP Prior (Orbbec Gemini 336L / Apple LiDAR without VIO):
+        // Locks all 6-DOF on flat ceilings, floors, and blank walls where pure geometric ICP is degenerate,
+        // and cross-checks IMU rotation against metric vision so bad IMUs can never flip the map!
+        bool has_rgbd_pnp = false;
+        bool rgbd_imu_rejected = false;
+        size_t rgbd_pnp_inliers = 0;
+        double rgbd_pnp_err_px = 0.0;
+        math::SE3d rgbd_pnp_pose = prev_pose;
+        if (!has_lidar && !used_vio_prior && active_depth.has_value() && bundle.rgb_frame.has_value()) {
+            if (has_prev_rgbd_ && had_prev) {
+                math::SO3d R_imu_cp;
+                bool have_imu_rot = false;
+                if (sync_bundle.imu_measurements.size() >= 2) {
+                    math::Vec3d drot(0.0, 0.0, 0.0);
+                    double pt = sync_bundle.imu_measurements.front().timestamp_sec;
+                    for (const auto& m : sync_bundle.imu_measurements) {
+                        const double dt_i = std::clamp(m.timestamp_sec - pt, 0.0, 0.05);
+                        pt = m.timestamp_sec;
+                        if (dt_i > 1e-6) drot += m.gyro_rads * dt_i;
+                    }
+                    R_imu_cp = math::SO3d::exp(-drot);
+                    have_imu_rot = true;
+                }
+                math::SE3d dT_rgbd = math::SE3d::Identity();
+                size_t rgbd_inl = 0;
+                double rgbd_err = 1e9;
+                if (estimateRgbdMetricDeltaPnp(prev_rgbd_rgb_, prev_rgbd_depth_, bundle.rgb_frame.value(),
+                                               have_imu_rot ? &R_imu_cp : nullptr,
+                                               dT_rgbd, rgbd_inl, rgbd_err) &&
+                    rgbd_inl >= 14 && rgbd_err <= 2.5) {
+                    const double step_m = dT_rgbd.t.norm();
+                    const double step_deg = dT_rgbd.so3.log().norm() * math::kRadToDeg;
+                    if (std::isfinite(step_m) && step_m < 0.65 && step_deg < 28.0) {
+                        rgbd_pnp_pose = prev_pose * dT_rgbd;
+                        rgbd_pnp_pose.so3.normalize();
+                        has_rgbd_pnp = true;
+                        rgbd_pnp_inliers = rgbd_inl;
+                        rgbd_pnp_err_px = rgbd_err;
+                        // IMU-vs-RGB-D Consistency Watchdog: if IMU gyro disagrees with crisp metric RGB-D PnP
+                        // by > 8 deg, lock pose to rgbd_pnp_pose and feed zero-rate neutral IMU so stale poisoned
+                        // last_imu_ samples can NEVER double-rotate or flip AvSlamEngine!
+                        if (have_imu_rot) {
+                            const double diff_deg =
+                                (R_imu_cp.inverse() * dT_rgbd.so3).log().norm() * math::kRadToDeg;
+                            if (diff_deg > 8.0) {
+                                rgbd_imu_rejected = true;
+                                core::ImuMeasurement m0, m1;
+                                m0.timestamp_sec = prev_rgbd_rgb_.timestamp_sec;
+                                m1.timestamp_sec = bundle.rgb_frame->timestamp_sec;
+                                m0.gyro_rads = m1.gyro_rads = math::Vec3d(0.0, 0.0, 0.0);
+                                m0.accel_mps2 = m1.accel_mps2 =
+                                    rgbd_pnp_pose.so3.inverse() * math::Vec3d(0.0, 0.0, 9.80665);
+                                sync_bundle.imu_measurements = {m0, m1};
+                                sync_bundle.has_valid_imu_coverage = true;
+                                core_engine_.resetPose(rgbd_pnp_pose);
+                            }
+                        }
+                    }
+                }
+            }
+            prev_rgbd_rgb_ = bundle.rgb_frame.value();
+            prev_rgbd_depth_ = active_depth.value();
+            has_prev_rgbd_ = true;
+        }
+
         ok = core_engine_.processBundle(sync_bundle, out_body_frame, out_world_frame, out_metrics);
+        if (ok && has_rgbd_pnp) {
+            out_metrics.visual_update_applied = true;
+            out_metrics.visual_patch_correspondences = rgbd_pnp_inliers;
+            out_metrics.photometric_rmse = rgbd_pnp_err_px;
+            if (rgbd_imu_rejected || out_metrics.is_degenerate || out_metrics.geometric_rmse_m > 0.12) {
+                // Flat ceiling/wall/floor or bad-IMU guard: lock pose to crisp metric RGB-D PnP!
+                core_engine_.resetPose(rgbd_pnp_pose);
+                const math::SE3d T_fix = rgbd_pnp_pose;
+                for (size_t pi = 0; pi < out_body_frame.points.size() && pi < out_world_frame.points.size(); ++pi) {
+                    const auto& pb = out_body_frame.points[pi];
+                    const math::Vec3d pw = T_fix.transform(math::Vec3d(pb.x, pb.y, pb.z));
+                    out_world_frame.points[pi].x = pw.x;
+                    out_world_frame.points[pi].y = pw.y;
+                    out_world_frame.points[pi].z = pw.z;
+                }
+            }
+        }
         if (ok) {
             // Sanity guard for narrow-FOV Depth-only scans: prevent blank-wall ICP slippage / velocity blowups
             if (!has_lidar && had_prev) {
@@ -2499,6 +2791,23 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
                         for (size_t i = 0; i < out_body_frame.points.size(); ++i) {
                             auto pw = out_body_frame.points[i];
                             const math::Vec3d vw = vio_predicted_pose.transform(math::Vec3d(pw.x, pw.y, pw.z));
+                            pw.x = vw.x; pw.y = vw.y; pw.z = vw.z;
+                            out_world_frame.points[i] = pw;
+                        }
+                    }
+                } else if (has_rgbd_pnp) {
+                    // Proprietary RGB-D Metric Feature PnP guard (Orbbec 336L / narrow-FOV RGB-D):
+                    // Keep millimeter Surfel ICP refinement when consistent, clamp back to exact metric
+                    // RGB-D PnP whenever flat ceilings/walls/floors or a bad IMU pull ICP off-track!
+                    const double dev_m = (cur_pose.t - rgbd_pnp_pose.t).norm();
+                    const double dev_deg =
+                        (rgbd_pnp_pose.so3.inverse() * cur_pose.so3).log().norm() * math::kRadToDeg;
+                    if (rgbd_imu_rejected || dev_m > 0.04 || dev_deg > 3.5 || !std::isfinite(dev_m)) {
+                        core_engine_.resetPose(rgbd_pnp_pose);
+                        out_world_frame.points.resize(out_body_frame.points.size());
+                        for (size_t i = 0; i < out_body_frame.points.size(); ++i) {
+                            auto pw = out_body_frame.points[i];
+                            const math::Vec3d vw = rgbd_pnp_pose.transform(math::Vec3d(pw.x, pw.y, pw.z));
                             pw.x = vw.x; pw.y = vw.y; pw.z = vw.z;
                             out_world_frame.points[i] = pw;
                         }
