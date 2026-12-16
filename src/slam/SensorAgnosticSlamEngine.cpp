@@ -2472,9 +2472,15 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
             // Triangulate verified 3D colored points from ALL auxiliary cameras using their rigid
             // rig extrinsics T_rig_cam (+45 deg pitch, +/-120 deg yaw) into the unified world cloud!
             if (pnp_ok && !extra_rgbs.empty()) {
+                // Convert Optical RDF T_cam_lidar -> FLU T_lidar_camflu so multi-cam triangulation & LiDAR colorization
+                // share the exact same unified T_cam_lidar convention!
+                math::Mat3d R_opt_flu = math::Mat3d::Zero();
+                R_opt_flu(0, 1) = -1.0; R_opt_flu(1, 2) = -1.0; R_opt_flu(2, 0) = 1.0;
+                const math::SE3d T_flu_opt(math::SO3d(R_opt_flu).inverse(), math::Vec3d(0.0, 0.0, 0.0));
                 for (const auto& ex : extra_rgbs) {
                     if (ex.frame.gray_bytes.empty() || ex.frame.intrinsics.width < 64) continue;
-                    const math::SE3d T_w_ex = mono_state_.T_world_body * ex.T_cam_lidar;
+                    const math::SE3d T_rig_exflu = (T_flu_opt * ex.T_cam_lidar).inverse();
+                    const math::SE3d T_w_ex = mono_state_.T_world_body * T_rig_exflu;
                     auto it = prev_extra_mono_kfs_.find(ex.sensor_id);
                     if (it == prev_extra_mono_kfs_.end()) {
                         prev_extra_mono_kfs_[ex.sensor_id] = {ex.frame, T_w_ex};
@@ -3131,10 +3137,22 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
                         if (out_world_frame.points[i].colorized) continue;
                         const auto& pb = out_body_frame.points[i];
                         math::Vec3d pc = T_cam_body.transform(math::Vec3d(pb.x, pb.y, pb.z));
-                        if (pc.z < 0.25 || pc.z > 25.0) continue;
-                        math::Vec2d uv = rgb.intrinsics.project(pc, false);
-                        int u = static_cast<int>(std::round(uv.x));
-                        int v = static_cast<int>(std::round(uv.y));
+                        const double rng = pc.norm();
+                        if (rng < 0.25 || rng > 25.0) continue;
+                        double u_f = -1.0, v_f = -1.0;
+                        if (rgb.intrinsics.lens_model == core::LensModel::FISHEYE_EQUIDISTANT) {
+                            const math::Vec3d p_flu(pc.z, -pc.x, -pc.y);
+                            if (!rgb.intrinsics.projectFluPoint(p_flu, u_f, v_f, true)) continue;
+                            if (!rgb.intrinsics.isInsideValidMask(u_f, v_f, 5.0)) continue;
+                        } else {
+                            if (pc.z < 0.25 || pc.z > 25.0) continue;
+                            math::Vec2d uv = rgb.intrinsics.project(pc, true);
+                            u_f = uv.x;
+                            v_f = uv.y;
+                            if (!rgb.intrinsics.isInsideValidMask(u_f, v_f, 4.0)) continue;
+                        }
+                        int u = static_cast<int>(std::round(u_f));
+                        int v = static_cast<int>(std::round(v_f));
                         if (u < 2 || v < 2 || u >= cw - 2 || v >= ch - 2) continue;
                         size_t ridx = static_cast<size_t>((v * cw + u) * 3);
                         out_body_frame.points[i].r = out_world_frame.points[i].r = rgb.rgb_bytes[ridx + 0];

@@ -977,17 +977,31 @@ void AvSlamEngine::colorizeAndExtractVisualPatches(const core::RgbFrame& rgb_fra
     for (size_t i = 0; i < n_pts; ++i) {
         const auto& pt_world = io_world_frame.points[i];
         const math::Vec3d p_cam = T_cam_world_rgb.transform(math::Vec3d(pt_world.x, pt_world.y, pt_world.z));
-        if (p_cam.z <= 0.20 || p_cam.z > 35.0) continue;
-        if (!rgb_frame.intrinsics.isInFieldOfView(p_cam, 6.0)) continue;
+        const double rng = p_cam.norm();
+        if (rng <= 0.20 || rng > 35.0) continue;
 
-        const math::Vec2d uv = rgb_frame.intrinsics.project(p_cam, true);
-        proj[i].u = static_cast<float>(uv.x);
-        proj[i].v = static_cast<float>(uv.y);
-        proj[i].z = static_cast<float>(p_cam.z);
+        double u_f = -1.0, v_f = -1.0;
+        if (rgb_frame.intrinsics.lens_model == core::LensModel::FISHEYE_EQUIDISTANT) {
+            // Convert Optical RDF (+X right, +Y down, +Z fwd) -> Camera FLU (+X fwd, +Y left, +Z up)
+            const math::Vec3d p_flu(p_cam.z, -p_cam.x, -p_cam.y);
+            if (!rgb_frame.intrinsics.projectFluPoint(p_flu, u_f, v_f, true)) continue;
+            if (!rgb_frame.intrinsics.isInsideValidMask(u_f, v_f, 5.0)) continue;
+            proj[i].z = static_cast<float>(rng);
+        } else {
+            if (p_cam.z <= 0.20 || p_cam.z > 35.0) continue;
+            if (!rgb_frame.intrinsics.isInFieldOfView(p_cam, 6.0)) continue;
+            const math::Vec2d uv = rgb_frame.intrinsics.project(p_cam, true);
+            u_f = uv.x;
+            v_f = uv.y;
+            if (!rgb_frame.intrinsics.isInsideValidMask(u_f, v_f, 4.0)) continue;
+            proj[i].z = static_cast<float>(p_cam.z);
+        }
+        proj[i].u = static_cast<float>(u_f);
+        proj[i].v = static_cast<float>(v_f);
         proj[i].in_fov = true;
 
-        const int zx = std::clamp(static_cast<int>(uv.x) / 2, 0, zb_w - 1);
-        const int zy = std::clamp(static_cast<int>(uv.y) / 2, 0, zb_h - 1);
+        const int zx = std::clamp(static_cast<int>(u_f) / 2, 0, zb_w - 1);
+        const int zy = std::clamp(static_cast<int>(v_f) / 2, 0, zb_h - 1);
         float& cell = z_buffer[static_cast<size_t>(zy * zb_w + zx)];
         if (proj[i].z < cell) cell = proj[i].z;
     }
