@@ -777,6 +777,32 @@ void AvSlamEngine::solveJointMapOptimization(const std::vector<math::Vec3d>& fea
         state_.bias_accel_mps2 += math::Vec3d(dx[12], dx[13], dx[14]);
         state_.gravity_mps2     = gravityBoxPlus(state_.gravity_mps2, gb_curr, dx[15], dx[16]);
 
+        // Guard narrow-FOV RGB-D / degenerate LIO against gravity-tilt runaway & velocity explosion:
+        // World Z is already gravity-leveled at init, so clamp gravity_mps2 within 8 deg of -Z!
+        {
+            const math::Vec3d g_nom(0.0, 0.0, -1.0);
+            const math::Vec3d g_hat = state_.gravity_mps2.normalized();
+            const double cos_tilt = std::clamp(g_hat.dot(g_nom), -1.0, 1.0);
+            constexpr double kMaxTiltRad = 8.0 * math::kDegToRad;
+            if (std::acos(cos_tilt) > kMaxTiltRad) {
+                math::Vec3d perp = g_hat - g_nom * cos_tilt;
+                const double pn = perp.norm();
+                if (pn > 1e-8) {
+                    state_.gravity_mps2 =
+                        (g_nom * std::cos(kMaxTiltRad) + (perp / pn) * std::sin(kMaxTiltRad)) * kGravityMag;
+                } else {
+                    state_.gravity_mps2 = g_nom * kGravityMag;
+                }
+            }
+            const double vnorm = state_.velocity_mps.norm();
+            if (vnorm > 3.5) {
+                state_.velocity_mps *= (3.5 / vnorm);
+            }
+            if (io_metrics.is_degenerate || io_metrics.geometric_rmse_m > 0.12) {
+                state_.velocity_mps *= 0.80;
+            }
+        }
+
         for (int i = 0; i < 3; ++i) {
             state_.bias_gyro_rads[i]  = std::clamp(state_.bias_gyro_rads[i], -0.25, 0.25);
             state_.bias_accel_mps2[i] = std::clamp(state_.bias_accel_mps2[i], -1.5, 1.5);

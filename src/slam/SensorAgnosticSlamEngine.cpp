@@ -2074,10 +2074,10 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
 
             std::vector<MonoKfObs> tracked_kf_obs;
             double accepted_jump_deg = 0.0;
-            if (pnp_ok && inl_cnt >= 10 && mean_err <= 2.9) {
+            if (pnp_ok && inl_cnt >= 8 && mean_err <= 3.5) {
                 const double jump_m = (T_solved.t - mono_state_.T_world_body.t).norm();
                 const double jump_deg = (mono_state_.T_world_body.so3.inverse() * T_solved.so3).log().norm() * math::kRadToDeg;
-                if (jump_m < 0.65 && jump_deg < 28.0) {
+                if (jump_m < 0.75 && jump_deg < 30.0) {
                     accepted_jump_deg = jump_deg;
                     const math::Vec3d step_w = T_solved.t - mono_state_.T_world_body.t;
                     mono_state_.T_world_body = T_solved;
@@ -2087,7 +2087,7 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
                     out_metrics.visual_patch_correspondences = inl_cnt;
                     out_metrics.photometric_rmse = mean_err;
 
-                    const bool crisp_tracking = (inl_cnt >= 12 && mean_err <= 2.5 && jump_deg < 14.0);
+                    const bool crisp_tracking = (inl_cnt >= 8 && mean_err <= 3.2 && jump_deg < 18.0);
                     tracked_kf_obs.reserve(inl_cnt);
                     for (size_t k = 0; k < obs.size(); ++k) {
                         auto& lm = mono_landmarks_[obs[k].lm_idx];
@@ -2112,11 +2112,37 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
             }
 
             if (!pnp_ok) {
-                // Coast gently on IMU orientation only (never explode position on blur/occlusion!)
+                // Coast smoothly: with IMU use gyro; without IMU (pure monocular webcam) use 2D-2D
+                // optical-flow rotation + damped velocity so panning across low-texture walls NEVER stalls!
                 if (!imus.empty()) {
                     mono_state_.T_world_body.so3 = mono_state_.T_world_body.so3 * math::SO3d::exp(d_rot_body);
+                    mono_vel_world_ *= 0.5;
+                } else {
+                    auto flow_tracks = trackSparseFeaturesLK(prev_mono_frame_, rgb, nullptr);
+                    if (flow_tracks.size() >= 8) {
+                        std::vector<double> dus, dvs;
+                        dus.reserve(flow_tracks.size());
+                        dvs.reserve(flow_tracks.size());
+                        for (const auto& ft : flow_tracks) {
+                            dus.push_back(ft.du);
+                            dvs.push_back(ft.dv);
+                        }
+                        const size_t mid = dus.size() / 2;
+                        std::nth_element(dus.begin(), dus.begin() + mid, dus.end());
+                        std::nth_element(dvs.begin(), dvs.begin() + mid, dvs.end());
+                        const double dyaw = std::clamp(dus[mid] / std::max(80.0, fx), -0.35, 0.35);
+                        const double dpitch = std::clamp(-dvs[mid] / std::max(80.0, fy), -0.25, 0.25);
+                        mono_state_.T_world_body.so3 =
+                            mono_state_.T_world_body.so3 * math::SO3d::exp(math::Vec3d(0.0, dpitch, dyaw));
+                        mono_state_.T_world_body.so3.normalize();
+                        math::Vec3d coast_step = mono_vel_world_ * (dt_frame * 0.45);
+                        if (coast_step.norm() > 0.12) coast_step = coast_step.normalized() * 0.12;
+                        mono_state_.T_world_body.t += coast_step;
+                        mono_vel_world_ *= 0.75;
+                    } else {
+                        mono_vel_world_ *= 0.4;
+                    }
                 }
-                mono_vel_world_ *= 0.5;
             }
 
             // Prune stale landmarks that fell out of view
@@ -2150,8 +2176,8 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
                 if (mono_keyframes_.size() > 12) mono_keyframes_.erase(mono_keyframes_.begin());
                 runLocalBundleAdjustment(used_imu_rot_prior);
 
-                // Anti-spray gate: only emit dense MVS points on crisp, well-tracked keyframes!
-                if (mono_keyframes_.size() >= 2 && inl_cnt >= 14 && mean_err <= 2.3 && accepted_jump_deg < 10.0) {
+                // Anti-spray gate: emit dense MVS points on well-tracked keyframes (tuned for both LiDAR-less phones & webcams)
+                if (mono_keyframes_.size() >= 2 && inl_cnt >= 8 && mean_err <= 3.2 && accepted_jump_deg < 16.0) {
                     std::vector<MvsKeyframeView> neighbors;
                     neighbors.reserve(mono_keyframes_.size());
                     for (size_t ki = 0; ki + 1 < mono_keyframes_.size(); ++ki) {
@@ -2178,11 +2204,25 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
                 }
             }
 
-            // Re-bootstrap cleanly if all landmarks were lost (e.g. covered lens)
-            if (active_lms < 8 && !pnp_ok) {
+            // Replenish landmarks immediately if tracking dipped but we still have parallax keyframes!
+            if (!pnp_ok && active_lms < 18 && !mono_keyframes_.empty()) {
+                if (MonoKeyframe* best_kf = findBestParallaxKeyframe(0.05, 2.50)) {
+                    new_kf_triang_obs.clear();
+                    triangulateAgainstKeyframe(*best_kf, true);
+                    active_lms = 0;
+                    for (const auto& lm : mono_landmarks_) {
+                        if (lm.active) active_lms++;
+                    }
+                }
+            }
+
+            // Re-bootstrap cleanly ONLY if all landmarks were lost (e.g. covered lens)
+            if (active_lms < 6 && !pnp_ok) {
                 mono_map_initialized_ = false;
                 mono_landmarks_.clear();
-                mono_keyframes_.clear();
+                if (mono_keyframes_.size() > 2) {
+                    mono_keyframes_.erase(mono_keyframes_.begin(), mono_keyframes_.end() - 2);
+                }
                 mono_anchor_kf_rgb_ = rgb;
                 mono_anchor_kf_pose_ = mono_state_.T_world_body;
                 has_mono_anchor_kf_ = true;
@@ -2240,8 +2280,28 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
 
     // 2. Build unified SyncBundle for AvSlamEngine
     sync::SyncBundle sync_bundle;
-    sync_bundle.imu_measurements = bundle.imu_measurements;
-    sync_bundle.has_valid_imu_coverage = (bundle.imu_measurements.size() >= 2);
+    sync_bundle.imu_measurements.clear();
+    if (!bundle.lidar_frame.has_value() && active_depth.has_value() && !bundle.imu_measurements.empty()) {
+        // Window IMU samples strictly to the current depth frame interval so queued USB IMU bursts
+        // are NEVER double-integrated into AvSlamEngine!
+        const double t_end = active_depth->timestamp_sec + 0.015;
+        const double t_start = (last_depth_rgb_ts_ > 0.0 && (active_depth->timestamp_sec - last_depth_rgb_ts_) < 0.35)
+            ? (last_depth_rgb_ts_ - 0.015)
+            : (active_depth->timestamp_sec - 0.12);
+        sync_bundle.imu_measurements.reserve(bundle.imu_measurements.size());
+        for (const auto& m : bundle.imu_measurements) {
+            if (m.timestamp_sec >= t_start && m.timestamp_sec <= t_end) {
+                sync_bundle.imu_measurements.push_back(m);
+            }
+        }
+        if (sync_bundle.imu_measurements.size() < 2) {
+            sync_bundle.imu_measurements = bundle.imu_measurements;
+        }
+        last_depth_rgb_ts_ = active_depth->timestamp_sec;
+    } else {
+        sync_bundle.imu_measurements = bundle.imu_measurements;
+    }
+    sync_bundle.has_valid_imu_coverage = (sync_bundle.imu_measurements.size() >= 2);
     sync_bundle.rgb_frame = bundle.rgb_frame;
 
     const bool has_primary_lidar = (bundle.lidar_frame.has_value() && !bundle.lidar_frame->points.empty());
