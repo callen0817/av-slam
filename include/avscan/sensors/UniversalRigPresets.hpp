@@ -63,7 +63,17 @@ public:
             p.rig_config = GenericSensorRigConfig::presetRoboSenseAiry();
             list.push_back(p);
         }
-        // 5. AV ScanAR M (Universal Mobile USB-C Mount: iOS / Android Phone & Tablet + Airy)
+        // 5. AV ScanAR-RTK3 (Airy + 3x 185-deg ELP Fisheye @ +45 deg Upward Pitch, 120 deg Yaw + Dual RTK)
+        {
+            UniversalHardwareProfile p;
+            p.profile_id = "scanar_rtk3_360";
+            p.display_name = "AV ScanAR-RTK3 (Airy + 3x 185° ELP @ +45° + Dual RTK)";
+            p.description = "360° hemispherical rig: Airy LiDAR + 3x 185° fisheye cameras pitched +45° up at 0°/+120°/-120° (r=72mm) + Dual RTK";
+            p.expected_channels = slam::SENSOR_LIDAR | slam::SENSOR_RGB_CAMERA | slam::SENSOR_IMU | slam::SENSOR_GNSS_RTK;
+            p.rig_config = GenericSensorRigConfig::presetRoboSenseAiry();
+            list.push_back(p);
+        }
+        // 6. AV ScanAR M (Universal Mobile USB-C Mount: iOS / Android Phone & Tablet + Airy)
         {
             UniversalHardwareProfile p;
             p.profile_id = "ios_mounted_airy";

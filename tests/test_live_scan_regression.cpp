@@ -1277,6 +1277,67 @@ bool testRgbdMetricPnpFlatWallAndBadImuWatchdog() {
     return true;
 }
 
+bool testMultiCamOverlapAutoAngleCalibrator() {
+    // Synthesize exact ScanAR-RTK3 3x 185-deg fisheye rig (+45 deg upward pitch, 0 / -120 / +120 deg scrambled USB order!)
+    const int W = 320, H = 180;
+    auto makeFishIntr = [&]() -> core::CameraIntrinsics {
+        core::CameraIntrinsics intr;
+        intr.width = W; intr.height = H;
+        intr.lens_model = core::LensModel::FISHEYE_EQUIDISTANT;
+        intr.fx = 79.0; intr.fy = 79.0;
+        intr.cx = 160.0; intr.cy = 90.0;
+        intr.valid_circle_cx = 160.0;
+        intr.valid_circle_cy = 90.0;
+        intr.valid_circle_radius_px = 124.0;
+        return intr;
+    };
+    auto renderRoomFish = [&](double pitch_deg, double yaw_deg) -> core::RgbFrame {
+        core::RgbFrame f;
+        f.intrinsics = makeFishIntr();
+        f.gray_bytes.assign(static_cast<size_t>(W * H), 0);
+        const math::SO3d R_rig_cam =
+            math::SO3d::exp(math::Vec3d(0.0, 0.0, yaw_deg * math::kDegToRad)) *
+            math::SO3d::exp(math::Vec3d(0.0, pitch_deg * math::kDegToRad, 0.0));
+        for (int v = 0; v < H; ++v) {
+            for (int u = 0; u < W; ++u) {
+                if (!f.intrinsics.isInsideValidMask(u, v, 0.0)) continue;
+                const math::Vec3d rc = f.intrinsics.unprojectToFluRay(u, v);
+                const math::Vec3d rw = R_rig_cam * rc;
+                // Distinct asymmetric room sky/wall pattern so +120 vs -120 are uniquely identifiable!
+                const double az = std::atan2(rw.y, rw.x);
+                const double el = std::asin(std::clamp(rw.z, -1.0, 1.0));
+                const double pat = 0.50 + 0.22 * std::sin(az * 2.0 + 0.4) +
+                                   0.18 * std::cos(az * 3.0 - el * 4.0) +
+                                   0.15 * std::sin(el * 7.0 + az * 5.0);
+                f.gray_bytes[static_cast<size_t>(v * W + u)] =
+                    static_cast<uint8_t>(std::clamp(pat * 235.0, 15.0, 245.0));
+            }
+        }
+        return f;
+    };
+
+    // Pass cameras in SCRAMBLED order: Cam 0 = 0 deg, Cam 1 = -120 deg (Rear-Right), Cam 2 = +120 deg (Rear-Left)
+    std::vector<core::RgbFrame> cams = {
+        renderRoomFish(-45.0, 0.0),
+        renderRoomFish(-45.0, -120.0),
+        renderRoomFish(-45.0, 120.0)
+    };
+    std::vector<calibration::MultiCamExtrinsicEstimate> ests;
+    const bool ok = calibration::CameraLensCalibrator::autoCalibrateMultiCamAngles(cams, ests, true);
+    if (!ok || ests.size() != 3 ||
+        std::abs(ests[0].pitch_deg + 45.0) > 1.0 ||
+        std::abs(ests[1].yaw_deg + 120.0) > 9.0 ||
+        std::abs(ests[2].yaw_deg - 120.0) > 9.0) {
+        std::printf("[FAIL] Multi-Cam Overlap Auto-Calibrator failed (ok=%d, pitch=%.1f, y1=%.1f, y2=%.1f)\n",
+                    ok ? 1 : 0, ests.size() > 0 ? ests[0].pitch_deg : 0.0,
+                    ests.size() > 1 ? ests[1].yaw_deg : 0.0, ests.size() > 2 ? ests[2].yaw_deg : 0.0);
+        return false;
+    }
+    std::printf("[PASS] ScanAR-RTK3 Multi-Cam Overlap Auto-Calibrator (pitch=+%.0f deg up, Cam1=%.1f deg, Cam2=+%.1f deg, ZNCC=%.2f/%.2f)\n",
+                -ests[0].pitch_deg, ests[1].yaw_deg, ests[2].yaw_deg, ests[1].overlap_zncc, ests[2].overlap_zncc);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1316,6 +1377,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!testRgbdMetricPnpFlatWallAndBadImuWatchdog()) {
+        return 1;
+    }
+    if (!testMultiCamOverlapAutoAngleCalibrator()) {
         return 1;
     }
 

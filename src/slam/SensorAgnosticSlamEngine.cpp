@@ -1089,15 +1089,30 @@ static bool estimateRgbdMetricDeltaPnp(const core::RgbFrame& prev_rgb,
 
         const int dw = prev_depth.width;
         const int dh = prev_depth.height;
-        const double sx = static_cast<double>(dw) / static_cast<double>(w);
-        const double sy = static_cast<double>(dh) / static_cast<double>(h);
+        core::CameraIntrinsics depth_intr = prev_depth.intrinsics;
+        if (depth_intr.width <= 0 || depth_intr.height <= 0 || depth_intr.fx <= 1.0) {
+            depth_intr.width = dw;
+            depth_intr.height = dh;
+            // Orbbec Gemini 336L 4:3 depth FOV (~87 deg H) fallback when depth intrinsics unset
+            depth_intr.fx = static_cast<double>(dw) * 0.56;
+            depth_intr.fy = depth_intr.fx;
+            depth_intr.cx = static_cast<double>(dw) * 0.5;
+            depth_intr.cy = static_cast<double>(dh) * 0.5;
+        }
 
         std::vector<PnpObservation> obs;
         obs.reserve(tracks.size());
         for (size_t i = 0; i < tracks.size(); ++i) {
             const auto& tr = tracks[i];
-            const int du = std::clamp(static_cast<int>(std::round(tr.u0 * sx)), 1, std::max(1, dw - 2));
-            const int dv = std::clamp(static_cast<int>(std::round(tr.v0 * sy)), 1, std::max(1, dh - 2));
+            const math::Vec3d ray0 = prev_rgb.intrinsics.unprojectToFluRay(tr.u0, tr.v0);
+            if (ray0.x <= 0.15) continue;
+            // Exact 3D ray projection from RGB (e.g. 16:9 1280x720) into Depth (e.g. 4:3 640x480)
+            // — eliminates 16:9 vs 4:3 aspect-ratio depth misalignment on Orbbec 336L!
+            double du_f = 0.0, dv_f = 0.0;
+            if (!depth_intr.projectFluPoint(ray0, du_f, dv_f, true)) continue;
+            const int du = static_cast<int>(std::round(du_f));
+            const int dv = static_cast<int>(std::round(dv_f));
+            if (du < 1 || dv < 1 || du >= dw - 1 || dv >= dh - 1) continue;
             float dvals[9];
             int dn = 0;
             for (int oy = -1; oy <= 1; ++oy) {
@@ -1110,8 +1125,6 @@ static bool estimateRgbdMetricDeltaPnp(const core::RgbFrame& prev_rgb,
             std::nth_element(dvals, dvals + dn / 2, dvals + dn);
             const double z_m = static_cast<double>(dvals[dn / 2]);
 
-            const math::Vec3d ray0 = prev_rgb.intrinsics.unprojectToFluRay(tr.u0, tr.v0);
-            if (ray0.x <= 0.15) continue;
             const math::Vec3d p_prev = ray0 * (z_m / ray0.x);
             obs.push_back({i, p_prev, tr.u1, tr.v1});
         }
@@ -1190,6 +1203,7 @@ void SensorAgnosticSlamEngine::reset() {
     agnostic_status_ = AgnosticSlamStatus{};
     has_prev_mono_frame_ = false;
     prev_mono_frame_ = core::RgbFrame{};
+    prev_extra_mono_kfs_.clear();
     has_mono_anchor_kf_ = false;
     mono_anchor_kf_rgb_ = core::RgbFrame{};
     mono_anchor_kf_pose_ = math::SE3d::Identity();
@@ -1698,6 +1712,7 @@ void SensorAgnosticSlamEngine::runLocalBundleAdjustment(bool has_imu_scale) {
 }
 
 bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
+                                                      const std::vector<ExtrinsicRgbInput>& extra_rgbs,
                                                       const std::vector<core::ImuMeasurement>& imus,
                                                       const ExternalPosePrior& vio_prior,
                                                       const std::vector<core::LidarPointXYZIRT>& aux_sparse_body,
@@ -2286,6 +2301,18 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
                 const double jump_deg = (mono_state_.T_world_body.so3.inverse() * T_solved.so3).log().norm() * math::kRadToDeg;
                 if (jump_m < 0.75 && jump_deg < 30.0) {
                     accepted_jump_deg = jump_deg;
+                    // Pure-Monocular Vertical/Scale Stabilizer: when running without IMU on a webcam,
+                    // damp spurious single-frame Z oscillation (+/-0.4 m scale jitter on flat walls)
+                    // while allowing smooth real elevation changes!
+                    if (imus.empty()) {
+                        math::Vec3d step_raw = T_solved.t - mono_state_.T_world_body.t;
+                        const double step_xy = std::hypot(step_raw.x, step_raw.y);
+                        const double max_dz = std::max(0.035, 0.45 * step_xy);
+                        if (std::abs(step_raw.z) > max_dz) {
+                            step_raw.z = (step_raw.z > 0.0) ? max_dz : -max_dz;
+                            T_solved.t.z = mono_state_.T_world_body.t.z + step_raw.z * 0.65;
+                        }
+                    }
                     const math::Vec3d step_w = T_solved.t - mono_state_.T_world_body.t;
                     mono_state_.T_world_body = T_solved;
                     mono_vel_world_ = mono_vel_world_ * 0.5 + (step_w * (1.0 / dt_frame)) * 0.5;
@@ -2437,7 +2464,56 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
                 mono_anchor_kf_pose_ = mono_state_.T_world_body;
                 has_mono_anchor_kf_ = true;
             }
-            agnostic_status_.mode_summary = "Monocular PnP AV-SLAM";
+            agnostic_status_.mode_summary = extra_rgbs.empty()
+                ? "Monocular PnP AV-SLAM"
+                : ("Multi-Cam 360° (" + std::to_string(1 + extra_rgbs.size()) + " Cams) AV-SLAM");
+
+            // Joint Multi-Camera 360° Real-Time Triangulation (e.g. ScanAR-RTK3 3x 185-deg ELP):
+            // Triangulate verified 3D colored points from ALL auxiliary cameras using their rigid
+            // rig extrinsics T_rig_cam (+45 deg pitch, +/-120 deg yaw) into the unified world cloud!
+            if (pnp_ok && !extra_rgbs.empty()) {
+                for (const auto& ex : extra_rgbs) {
+                    if (ex.frame.gray_bytes.empty() || ex.frame.intrinsics.width < 64) continue;
+                    const math::SE3d T_w_ex = mono_state_.T_world_body * ex.T_cam_lidar;
+                    auto it = prev_extra_mono_kfs_.find(ex.sensor_id);
+                    if (it == prev_extra_mono_kfs_.end()) {
+                        prev_extra_mono_kfs_[ex.sensor_id] = {ex.frame, T_w_ex};
+                        continue;
+                    }
+                    const double base_ex = (T_w_ex.t - it->second.second.t).norm();
+                    if (base_ex >= 0.08 && base_ex <= 2.2) {
+                        const math::SO3d R_10_ex = T_w_ex.so3.inverse() * it->second.second.so3;
+                        auto ex_tracks = trackSparseFeaturesLK(it->second.first, ex.frame, &R_10_ex);
+                        const int ew = ex.frame.intrinsics.width;
+                        const int eh = ex.frame.intrinsics.height;
+                        for (const auto& tr : ex_tracks) {
+                            math::Vec3d pw;
+                            if (!triangulateVerifiedWorldPoint(
+                                    it->second.second, T_w_ex,
+                                    it->second.first.intrinsics, ex.frame.intrinsics,
+                                    tr.u0, tr.v0, tr.u1, tr.v1,
+                                    1.8, 2.5, 0.35, 10.0, pw)) {
+                                continue;
+                            }
+                            uint8_t r = 200, g = 200, b = 200;
+                            const int ix = std::clamp(static_cast<int>(std::round(tr.u1)), 0, ew - 1);
+                            const int iy = std::clamp(static_cast<int>(std::round(tr.v1)), 0, eh - 1);
+                            const size_t pix = static_cast<size_t>(iy * ew + ix);
+                            if (ex.frame.rgb_bytes.size() >= static_cast<size_t>(ew * eh * 3)) {
+                                r = ex.frame.rgb_bytes[pix * 3 + 0];
+                                g = ex.frame.rgb_bytes[pix * 3 + 1];
+                                b = ex.frame.rgb_bytes[pix * 3 + 2];
+                            }
+                            emitWorldPoint(pw, r, g, b, 210.0f);
+                        }
+                        if (base_ex >= 0.16) {
+                            it->second = {ex.frame, T_w_ex};
+                        }
+                    } else if (base_ex > 2.2) {
+                        it->second = {ex.frame, T_w_ex};
+                    }
+                }
+            }
         }
     }
 
@@ -3071,7 +3147,7 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
             agnostic_status_.frames_processed++;
         }
     } else if (bundle.rgb_frame.has_value()) {
-        ok = runMonocularDirectStep(bundle.rgb_frame.value(), bundle.imu_measurements,
+        ok = runMonocularDirectStep(bundle.rgb_frame.value(), bundle.extra_rgb_frames, bundle.imu_measurements,
                                     bundle.external_vio_pose, bundle.auxiliary_sparse_points_body,
                                     out_body_frame, out_world_frame, out_metrics);
     }

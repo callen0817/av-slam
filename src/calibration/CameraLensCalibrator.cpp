@@ -74,19 +74,20 @@ LensAutoDetectResult CameraLensCalibrator::detectCircularMaskAndLens(const std::
     if (c_bl < corner_thresh) dark_corners++;
     if (c_br < corner_thresh) dark_corners++;
 
-    if (center_mean < 35.0 || dark_corners < 3) {
+    if (center_mean < 20.0 || dark_corners < 3) {
         return res;
     }
 
-    // Cast 36 radial rays outward from center to find the sharp circular lens-barrel dropoff
+    // Cast 72 radial rays (every 5 deg) outward from center so even 16:9 cropped circular fisheyes
+    // (where R_circle > height/2, e.g. 185-deg ELP at 1280x720) get 30+ crisp boundary hits!
     const double max_ray_r = 0.52 * std::hypot(static_cast<double>(width), static_cast<double>(height));
-    const double drop_thresh = std::max(corner_mean + 0.35 * (center_mean - corner_mean), 28.0);
+    const double drop_thresh = std::max(corner_mean + 0.30 * (center_mean - corner_mean), 20.0);
     std::vector<double> hit_radii;
     std::vector<double> hit_x, hit_y;
-    hit_radii.reserve(36);
+    hit_radii.reserve(72);
 
-    for (int k = 0; k < 36; ++k) {
-        const double ang = static_cast<double>(k) * (2.0 * math::kPi / 36.0);
+    for (int k = 0; k < 72; ++k) {
+        const double ang = static_cast<double>(k) * (2.0 * math::kPi / 72.0);
         const double ca = std::cos(ang);
         const double sa = std::sin(ang);
         // Walk inward from the image border to locate the outer edge of the bright image circle
@@ -152,10 +153,10 @@ LensAutoDetectResult CameraLensCalibrator::detectCircularMaskAndLens(const std::
     const double est_cx = (inl >= 12) ? (0.5 * cx0 + 0.5 * (sum_x / static_cast<double>(inl))) : cx0;
     const double est_cy = (inl >= 12) ? (0.5 * cy0 + 0.5 * (sum_y / static_cast<double>(inl))) : cy0;
 
-    // Conservative usable radius (inset 6% so blurred barrel ring is strictly excluded from tracking!)
-    const double safe_r = med_r * 0.94;
-    // Equidistant fisheye initial focal estimate: r = f * theta -> at circle edge theta ~ 1.48..1.55 rad
-    const double est_f = med_r / 1.50;
+    // Conservative usable radius (inset 4% so blurred barrel ring is excluded while keeping overlap!)
+    const double safe_r = med_r * 0.96;
+    // Equidistant fisheye focal estimate: r = f * theta -> for 180..185 deg lens, theta_edge ~ 1.58 rad
+    const double est_f = med_r / 1.58;
 
     res.circular_lens_detected = true;
     res.detected_model = core::LensModel::FISHEYE_EQUIDISTANT;
@@ -174,6 +175,188 @@ LensAutoDetectResult CameraLensCalibrator::detectCircularMaskAndLens(const std::
     io_intrinsics.valid_circle_cy = est_cy;
     io_intrinsics.valid_circle_radius_px = safe_r;
     return res;
+}
+
+bool CameraLensCalibrator::autoCalibrateMultiCamAngles(
+    const std::vector<core::RgbFrame>& cam_frames,
+    std::vector<MultiCamExtrinsicEstimate>& out_estimates,
+    bool prefer_scanar_rtk3_45deg) {
+    out_estimates.clear();
+    const size_t N = cam_frames.size();
+    if (N == 0) return false;
+
+    // Ensure every frame has grayscale bytes and valid intrinsics
+    std::vector<core::RgbFrame> frames = cam_frames;
+    for (auto& f : frames) {
+        const int w = f.intrinsics.width;
+        const int h = f.intrinsics.height;
+        if (w < 32 || h < 24) return false;
+        if (f.gray_bytes.size() < static_cast<size_t>(w * h) && f.rgb_bytes.size() >= static_cast<size_t>(w * h * 3)) {
+            f.gray_bytes.resize(static_cast<size_t>(w * h));
+            for (size_t i = 0; i < static_cast<size_t>(w * h); ++i) {
+                f.gray_bytes[i] = static_cast<uint8_t>(
+                    (77u * f.rgb_bytes[i * 3 + 0] +
+                     150u * f.rgb_bytes[i * 3 + 1] +
+                     29u * f.rgb_bytes[i * 3 + 2]) >> 8);
+            }
+        }
+        if (f.gray_bytes.size() < static_cast<size_t>(w * h)) return false;
+        if (f.intrinsics.lens_model == core::LensModel::PINHOLE_RADTAN) {
+            detectCircularMaskAndLens(f.gray_bytes, w, h, f.intrinsics);
+        }
+    }
+
+    auto sampleGray = [](const core::RgbFrame& f, double u, double v) -> double {
+        const int w = f.intrinsics.width;
+        const int h = f.intrinsics.height;
+        const int x0 = std::clamp(static_cast<int>(std::floor(u)), 0, w - 2);
+        const int y0 = std::clamp(static_cast<int>(std::floor(v)), 0, h - 2);
+        const double fx = std::clamp(u - x0, 0.0, 1.0);
+        const double fy = std::clamp(v - y0, 0.0, 1.0);
+        const size_t r0 = static_cast<size_t>(y0 * w + x0);
+        const size_t r1 = r0 + static_cast<size_t>(w);
+        return (1.0 - fy) * ((1.0 - fx) * f.gray_bytes[r0] + fx * f.gray_bytes[r0 + 1]) +
+               fy * ((1.0 - fx) * f.gray_bytes[r1] + fx * f.gray_bytes[r1 + 1]);
+    };
+
+    // Build a uniform Fibonacci sphere of 1600 unit world directions for fast overlap ZNCC scoring
+    constexpr int kNumRays = 1600;
+    std::vector<math::Vec3d> sphere_rays;
+    sphere_rays.reserve(kNumRays);
+    const double golden = math::kPi * (3.0 - std::sqrt(5.0));
+    for (int i = 0; i < kNumRays; ++i) {
+        const double z = 1.0 - (2.0 * (i + 0.5)) / static_cast<double>(kNumRays);
+        const double r = std::sqrt(std::max(0.0, 1.0 - z * z));
+        const double th = golden * i;
+        sphere_rays.emplace_back(r * std::cos(th), r * std::sin(th), z);
+    }
+
+    auto makeCamRot = [](double roll_deg, double pitch_deg, double yaw_deg) -> math::SO3d {
+        // R_rig_cam = Rz(yaw) * Ry(pitch) * Rx(roll) in FLU (+X fwd, +Y left, +Z up; pitch=-45 = +45 deg upward!)
+        return math::SO3d::exp(math::Vec3d(0.0, 0.0, yaw_deg * math::kDegToRad)) *
+               math::SO3d::exp(math::Vec3d(0.0, pitch_deg * math::kDegToRad, 0.0)) *
+               math::SO3d::exp(math::Vec3d(roll_deg * math::kDegToRad, 0.0, 0.0));
+    };
+
+    auto scoreOverlapZncc = [&](const core::RgbFrame& fa, const math::SO3d& R_rig_a,
+                                const core::RgbFrame& fb, const math::SO3d& R_rig_b) -> double {
+        const math::SO3d R_a_rig = R_rig_a.inverse();
+        const math::SO3d R_b_rig = R_rig_b.inverse();
+        double sa = 0.0, sb = 0.0;
+        std::vector<double> va, vb;
+        va.reserve(320);
+        vb.reserve(320);
+        for (const auto& rw : sphere_rays) {
+            const math::Vec3d ra = R_a_rig * rw;
+            const math::Vec3d rb = R_b_rig * rw;
+            double ua = 0.0, va_px = 0.0, ub = 0.0, vb_px = 0.0;
+            if (!fa.intrinsics.projectFluPoint(ra, ua, va_px, true) ||
+                !fa.intrinsics.isInsideValidMask(ua, va_px, 6.0)) continue;
+            if (!fb.intrinsics.projectFluPoint(rb, ub, vb_px, true) ||
+                !fb.intrinsics.isInsideValidMask(ub, vb_px, 6.0)) continue;
+            const double ia = sampleGray(fa, ua, va_px);
+            const double ib = sampleGray(fb, ub, vb_px);
+            va.push_back(ia);
+            vb.push_back(ib);
+            sa += ia;
+            sb += ib;
+        }
+        if (va.size() < 40) return -1.0;
+        const double ma = sa / static_cast<double>(va.size());
+        const double mb = sb / static_cast<double>(vb.size());
+        double num = 0.0, da = 0.0, db = 0.0;
+        for (size_t i = 0; i < va.size(); ++i) {
+            const double x = va[i] - ma;
+            const double y = vb[i] - mb;
+            num += x * y;
+            da += x * x;
+            db += y * y;
+        }
+        if (da < 1e-3 || db < 1e-3) return -1.0;
+        return num / std::sqrt(da * db);
+    };
+
+    // Determine optimal rig elevation pitch (-45 deg for ScanAR-RTK3 upward-tilted vs 0 deg horizontal)
+    double best_pitch_deg = prefer_scanar_rtk3_45deg ? -45.0 : 0.0;
+    if (N >= 2) {
+        const double pitch_cands[3] = {-45.0, -30.0, 0.0};
+        double best_pitch_score = -2.0;
+        for (double pc : pitch_cands) {
+            const math::SO3d R0 = makeCamRot(0.0, pc, 0.0);
+            double s_pos = scoreOverlapZncc(frames[0], R0, frames[1], makeCamRot(0.0, pc, 120.0));
+            double s_neg = scoreOverlapZncc(frames[0], R0, frames[1], makeCamRot(0.0, pc, -120.0));
+            double s_best = std::max(s_pos, s_neg);
+            if (prefer_scanar_rtk3_45deg && std::abs(pc + 45.0) < 1.0) s_best += 0.03;
+            if (s_best > best_pitch_score) {
+                best_pitch_score = s_best;
+                best_pitch_deg = pc;
+            }
+        }
+    }
+
+    const math::SO3d R0 = makeCamRot(0.0, best_pitch_deg, 0.0);
+    out_estimates.resize(N);
+
+    // Cam 0 is the reference Front camera (yaw = 0 deg)
+    out_estimates[0].cam_index = 0;
+    out_estimates[0].roll_deg = 0.0;
+    out_estimates[0].pitch_deg = best_pitch_deg;
+    out_estimates[0].yaw_deg = 0.0;
+    out_estimates[0].tx_m = 0.072;
+    out_estimates[0].ty_m = 0.0;
+    out_estimates[0].tz_m = -0.061;
+    out_estimates[0].overlap_zncc = 1.0;
+    out_estimates[0].valid = true;
+
+    // For every additional camera j = 1..N-1: coarse 15-deg yaw search + 3-deg fine refinement
+    for (size_t j = 1; j < N; ++j) {
+        double best_yaw = (j == 1) ? 120.0 : -120.0;
+        double best_sc = -2.0;
+        for (int yd = -180; yd < 180; yd += 15) {
+            if (std::abs(yd) < 30) continue;  // Distinct camera must face away from Cam 0
+            const double sc = scoreOverlapZncc(frames[0], R0, frames[j], makeCamRot(0.0, best_pitch_deg, static_cast<double>(yd)));
+            if (sc > best_sc) {
+                best_sc = sc;
+                best_yaw = static_cast<double>(yd);
+            }
+        }
+        // Fine 3-deg refinement around best_yaw
+        const double coarse_y = best_yaw;
+        for (int dy = -12; dy <= 12; dy += 3) {
+            const double cand_y = coarse_y + static_cast<double>(dy);
+            const double sc = scoreOverlapZncc(frames[0], R0, frames[j], makeCamRot(0.0, best_pitch_deg, cand_y));
+            if (sc > best_sc) {
+                best_sc = sc;
+                best_yaw = cand_y;
+            }
+        }
+        // Normalize yaw to [-180, 180]
+        while (best_yaw > 180.0) best_yaw -= 360.0;
+        while (best_yaw < -180.0) best_yaw += 360.0;
+
+        const double yrad = best_yaw * math::kDegToRad;
+        out_estimates[j].cam_index = j;
+        out_estimates[j].roll_deg = 0.0;
+        out_estimates[j].pitch_deg = best_pitch_deg;
+        out_estimates[j].yaw_deg = best_yaw;
+        out_estimates[j].tx_m = 0.072 * std::cos(yrad);
+        out_estimates[j].ty_m = 0.072 * std::sin(yrad);
+        out_estimates[j].tz_m = -0.061;
+        out_estimates[j].overlap_zncc = best_sc;
+        out_estimates[j].valid = (best_sc > 0.15);
+    }
+
+    // For a 3-camera rig, ensure Cam 1 and Cam 2 don't collide on the same hemisphere (+/-120 deg)
+    if (N == 3 && out_estimates[1].yaw_deg * out_estimates[2].yaw_deg > 0.0) {
+        // Assign the higher-confidence camera to its matched side and the other to the opposite side
+        const size_t weaker = (out_estimates[1].overlap_zncc >= out_estimates[2].overlap_zncc) ? 2 : 1;
+        const size_t stronger = (weaker == 1) ? 2 : 1;
+        out_estimates[weaker].yaw_deg = (out_estimates[stronger].yaw_deg > 0.0) ? -120.0 : 120.0;
+        const double yrad = out_estimates[weaker].yaw_deg * math::kDegToRad;
+        out_estimates[weaker].tx_m = 0.072 * std::cos(yrad);
+        out_estimates[weaker].ty_m = 0.072 * std::sin(yrad);
+    }
+    return true;
 }
 
 bool CameraLensCalibrator::saveCalibration(const std::string& calib_dir,

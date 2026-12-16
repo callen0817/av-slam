@@ -220,6 +220,7 @@ private:
     void runLocalBundleAdjustment(bool has_imu_scale);
 
     bool runMonocularDirectStep(const core::RgbFrame& rgb,
+                                const std::vector<ExtrinsicRgbInput>& extra_rgbs,
                                 const std::vector<core::ImuMeasurement>& imus,
                                 const ExternalPosePrior& vio_prior,
                                 const std::vector<core::LidarPointXYZIRT>& aux_sparse_body,
@@ -238,9 +239,10 @@ private:
     core::ExtrinsicCalibrationProfile cam_extrinsics_{};
     AgnosticSlamStatus agnostic_status_{};
 
-    // Proprietary Clean-Room Monocular Landmark-Map VIO / PnP SLAM state
+    // Proprietary Clean-Room Monocular & Multi-Camera 360 Landmark-Map VIO / PnP SLAM state
     bool has_prev_mono_frame_{false};
     core::RgbFrame prev_mono_frame_{};
+    std::unordered_map<std::string, std::pair<core::RgbFrame, math::SE3d>> prev_extra_mono_kfs_;
     bool has_mono_anchor_kf_{false};
     core::RgbFrame mono_anchor_kf_rgb_{};
     math::SE3d mono_anchor_kf_pose_{math::SE3d::Identity()};
