@@ -308,19 +308,63 @@ bool CameraLensCalibrator::autoCalibrateMultiCamAngles(
     out_estimates[0].overlap_zncc = 1.0;
     out_estimates[0].valid = true;
 
-    // For every additional camera j = 1..N-1: coarse 15-deg yaw search + 3-deg fine refinement
+    // For a 3-camera 360 rig (e.g. ScanAR-RTK3: 0 / +120 / -120 deg), evaluate the two physical
+    // 120-deg assignments directly (preventing ceiling-brightness aliasing from piling all 3 cams at +/-30 deg!),
+    // including ALL 3 pairwise overlaps (0-1, 0-2, and 1-2), then fine-refine each yaw within +/-12 deg!
+    if (N == 3) {
+        const double score_pos_neg =
+            scoreOverlapZncc(frames[0], R0, frames[1], makeCamRot(0.0, best_pitch_deg,  120.0)) +
+            scoreOverlapZncc(frames[0], R0, frames[2], makeCamRot(0.0, best_pitch_deg, -120.0)) +
+            scoreOverlapZncc(frames[1], makeCamRot(0.0, best_pitch_deg,  120.0),
+                             frames[2], makeCamRot(0.0, best_pitch_deg, -120.0));
+        const double score_neg_pos =
+            scoreOverlapZncc(frames[0], R0, frames[1], makeCamRot(0.0, best_pitch_deg, -120.0)) +
+            scoreOverlapZncc(frames[0], R0, frames[2], makeCamRot(0.0, best_pitch_deg,  120.0)) +
+            scoreOverlapZncc(frames[1], makeCamRot(0.0, best_pitch_deg, -120.0),
+                             frames[2], makeCamRot(0.0, best_pitch_deg,  120.0));
+
+        const double init_yaw[3] = {
+            0.0,
+            (score_pos_neg >= score_neg_pos) ? 120.0 : -120.0,
+            (score_pos_neg >= score_neg_pos) ? -120.0 : 120.0
+        };
+        for (size_t j = 1; j < 3; ++j) {
+            double best_yaw = init_yaw[j];
+            double best_sc = -2.0;
+            for (int dy = -12; dy <= 12; dy += 3) {
+                const double cand_y = init_yaw[j] + static_cast<double>(dy);
+                const double sc = scoreOverlapZncc(frames[0], R0, frames[j], makeCamRot(0.0, best_pitch_deg, cand_y));
+                if (sc > best_sc) {
+                    best_sc = sc;
+                    best_yaw = cand_y;
+                }
+            }
+            const double yrad = best_yaw * math::kDegToRad;
+            out_estimates[j].cam_index = j;
+            out_estimates[j].roll_deg = 0.0;
+            out_estimates[j].pitch_deg = best_pitch_deg;
+            out_estimates[j].yaw_deg = best_yaw;
+            out_estimates[j].tx_m = 0.072 * std::cos(yrad);
+            out_estimates[j].ty_m = 0.072 * std::sin(yrad);
+            out_estimates[j].tz_m = -0.061;
+            out_estimates[j].overlap_zncc = best_sc;
+            out_estimates[j].valid = true;
+        }
+        return true;
+    }
+
+    // General N != 3 camera ring: require >= 60 deg separation from Cam 0 so cameras never pile up
     for (size_t j = 1; j < N; ++j) {
-        double best_yaw = (j == 1) ? 120.0 : -120.0;
+        double best_yaw = (N == 2) ? 180.0 : (360.0 * static_cast<double>(j) / static_cast<double>(N));
         double best_sc = -2.0;
         for (int yd = -180; yd < 180; yd += 15) {
-            if (std::abs(yd) < 30) continue;  // Distinct camera must face away from Cam 0
+            if (std::abs(yd) < 60) continue;
             const double sc = scoreOverlapZncc(frames[0], R0, frames[j], makeCamRot(0.0, best_pitch_deg, static_cast<double>(yd)));
             if (sc > best_sc) {
                 best_sc = sc;
                 best_yaw = static_cast<double>(yd);
             }
         }
-        // Fine 3-deg refinement around best_yaw
         const double coarse_y = best_yaw;
         for (int dy = -12; dy <= 12; dy += 3) {
             const double cand_y = coarse_y + static_cast<double>(dy);
@@ -330,7 +374,6 @@ bool CameraLensCalibrator::autoCalibrateMultiCamAngles(
                 best_yaw = cand_y;
             }
         }
-        // Normalize yaw to [-180, 180]
         while (best_yaw > 180.0) best_yaw -= 360.0;
         while (best_yaw < -180.0) best_yaw += 360.0;
 
@@ -344,17 +387,6 @@ bool CameraLensCalibrator::autoCalibrateMultiCamAngles(
         out_estimates[j].tz_m = -0.061;
         out_estimates[j].overlap_zncc = best_sc;
         out_estimates[j].valid = (best_sc > 0.15);
-    }
-
-    // For a 3-camera rig, ensure Cam 1 and Cam 2 don't collide on the same hemisphere (+/-120 deg)
-    if (N == 3 && out_estimates[1].yaw_deg * out_estimates[2].yaw_deg > 0.0) {
-        // Assign the higher-confidence camera to its matched side and the other to the opposite side
-        const size_t weaker = (out_estimates[1].overlap_zncc >= out_estimates[2].overlap_zncc) ? 2 : 1;
-        const size_t stronger = (weaker == 1) ? 2 : 1;
-        out_estimates[weaker].yaw_deg = (out_estimates[stronger].yaw_deg > 0.0) ? -120.0 : 120.0;
-        const double yrad = out_estimates[weaker].yaw_deg * math::kDegToRad;
-        out_estimates[weaker].tx_m = 0.072 * std::cos(yrad);
-        out_estimates[weaker].ty_m = 0.072 * std::sin(yrad);
     }
     return true;
 }

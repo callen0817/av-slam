@@ -344,13 +344,16 @@ bool AvSpatialBundleExporter::renderEquirectangularPanoPng(
         }
     }
 
-    const math::SE3d T_station_world = T_world_station.inverse();
+    // Always render equirectangular station panos in the gravity-leveled upright world frame (+Z up)
+    // centered at T_world_station.t so inverted internal LiDAR IMUs (e.g. Airy Roll=180 deg) never flip the pano!
     constexpr double kPi = 3.14159265358979323846;
     const int w_i = static_cast<int>(width);
     const int h_i = static_cast<int>(height);
 
     for (const auto& p : global_cloud) {
-        const math::Vec3d lp = T_station_world.so3 * math::Vec3d(p.x, p.y, p.z) + T_station_world.t;
+        const math::Vec3d lp(p.x - T_world_station.t.x,
+                             p.y - T_world_station.t.y,
+                             p.z - T_world_station.t.z);
         const double r = lp.norm();
         if (r < 0.25 || r > 28.0) continue;
 
