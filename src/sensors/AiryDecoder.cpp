@@ -247,7 +247,7 @@ void AiryDecoder::setEnvironmentMode(AiryEnvironmentMode mode) {
         case AiryEnvironmentMode::INDOOR_SURVEY:
         default:
             active_min_range_m_ = kMinValidRangeMeters;
-            active_max_range_m_ = 35.0;
+            active_max_range_m_ = 60.0;
             break;
     }
 }
@@ -336,10 +336,11 @@ bool AiryDecoder::decodeMsopPacket(const uint8_t* data, size_t len,
     stats_.has_first_msop = true;
 
     double pkt_timestamp_sec = parseTimestamp10Bytes(data + 20);
-    if (accumulating_frame_.points.empty()) {
+    if (packets_in_current_sweep_ == 0 && accumulating_frame_.points.empty()) {
         accumulating_frame_.frame_id = next_frame_id_;
         accumulating_frame_.timestamp_start_sec = pkt_timestamp_sec;
     }
+    packets_in_current_sweep_++;
 
     out_packet_points.reserve(kMsopBlocksPerPacket * kChannelsPerBlock);
 
@@ -373,17 +374,22 @@ bool AiryDecoder::decodeMsopPacket(const uint8_t* data, size_t len,
         }
         double block_azimuth_deg = static_cast<double>(raw_azimuth) * kAzimuthResolutionDeg;
 
-        // Detect 360-degree sweep wrap-around on even block boundaries
+        // Detect 360-degree sweep wrap-around on even block boundaries.
+        // Emit even if points are empty during momentary bright-sunlight/open-sky revolutions (>=8 MSOP pkts)
+        // so 200Hz IMU dead-reckoning & trajectory updates NEVER freeze outdoors!
         if ((b % 2 == 0) && last_azimuth_deg_ >= 0.0) {
             if (block_azimuth_deg < last_azimuth_deg_ && (last_azimuth_deg_ - block_azimuth_deg) > 180.0) {
-                if (!accumulating_frame_.points.empty()) {
+                if (!accumulating_frame_.points.empty() || packets_in_current_sweep_ >= 8) {
                     accumulating_frame_.timestamp_end_sec = pkt_timestamp_sec + (b / 2) * kBlockIntervalSec;
-                    filterFlyingPixelsPerRing(accumulating_frame_.points,
-                                              env_mode_ == AiryEnvironmentMode::OUTDOOR_FOLIAGE ||
-                                              live_return_mode_ == 0x00);
+                    if (!accumulating_frame_.points.empty()) {
+                        filterFlyingPixelsPerRing(accumulating_frame_.points,
+                                                  env_mode_ == AiryEnvironmentMode::OUTDOOR_FOLIAGE ||
+                                                  live_return_mode_ == 0x00);
+                    }
                     out_completed_frame = std::move(accumulating_frame_);
                     out_sweep_completed = true;
                     next_frame_id_++;
+                    packets_in_current_sweep_ = 0;
                     accumulating_frame_ = core::LidarFrame{};
                     accumulating_frame_.frame_id = next_frame_id_;
                     accumulating_frame_.timestamp_start_sec = out_completed_frame.timestamp_end_sec;

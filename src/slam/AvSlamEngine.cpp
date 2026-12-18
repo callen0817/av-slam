@@ -791,8 +791,10 @@ void AvSlamEngine::solveJointMapOptimization(const std::vector<math::Vec3d>& fea
         state_.bias_accel_mps2 += math::Vec3d(dx[12], dx[13], dx[14]);
         state_.gravity_mps2     = gravityBoxPlus(state_.gravity_mps2, gb_curr, dx[15], dx[16]);
 
-        // Guard narrow-FOV RGB-D / degenerate LIO against gravity-tilt runaway & velocity explosion:
-        // World Z is already gravity-leveled at init, so clamp gravity_mps2 within 8 deg of -Z!
+        // Guard narrow-FOV RGB-D against gravity-tilt runaway & velocity explosion, while keeping
+        // 360-deg LiDAR (max_range > 8 m) fast & responsive outdoors (open sky / car-window up to 30 m/s!).
+        // CRITICAL: Never crush 360-deg LiDAR velocity by *= 0.80 on open-sky outdoor degeneracy, or
+        // walking out into an open driveway/yard freezes velocity to 0 and halts IMU dead-reckoning!
         {
             const math::Vec3d g_nom(0.0, 0.0, -1.0);
             const math::Vec3d g_hat = state_.gravity_mps2.normalized();
@@ -808,12 +810,16 @@ void AvSlamEngine::solveJointMapOptimization(const std::vector<math::Vec3d>& fea
                     state_.gravity_mps2 = g_nom * kGravityMag;
                 }
             }
+            const bool is_short_range_rgbd = (config_.sensor_rig.noise.max_valid_range_m <= 8.0);
+            const double max_v = is_short_range_rgbd ? 3.5 : 30.0;
             const double vnorm = state_.velocity_mps.norm();
-            if (vnorm > 3.5) {
-                state_.velocity_mps *= (3.5 / vnorm);
+            if (vnorm > max_v) {
+                state_.velocity_mps *= (max_v / vnorm);
             }
-            if (io_metrics.is_degenerate || io_metrics.geometric_rmse_m > 0.12) {
+            if (is_short_range_rgbd && (io_metrics.is_degenerate || io_metrics.geometric_rmse_m > 0.12)) {
                 state_.velocity_mps *= 0.80;
+            } else if (!is_short_range_rgbd && io_metrics.geometric_rmse_m > 0.25 && vnorm > 15.0) {
+                state_.velocity_mps *= 0.96;
             }
         }
 
@@ -1145,7 +1151,7 @@ bool AvSlamEngine::processSingleSweep(const sync::SyncBundle& bundle,
     const auto t_frame_start = std::chrono::steady_clock::now();
     out_metrics = EstimatorMetrics{};
 
-    if (bundle.lidar_frame.points.empty()) {
+    if (bundle.lidar_frame.points.empty() && bundle.imu_measurements.empty()) {
         return false;
     }
 
@@ -1251,7 +1257,13 @@ bool AvSlamEngine::processSingleSweep(const sync::SyncBundle& bundle,
             }
         }
     }
-    solveJointMapOptimization(feats_body, preint, pyr_ptr, patches_ptr, out_metrics);
+    if (!feats_body.empty()) {
+        solveJointMapOptimization(feats_body, preint, pyr_ptr, patches_ptr, out_metrics);
+    } else {
+        // Pure-IMU dead-reckoning bridge through momentary bright-sunlight / open-sky sweeps
+        // so the trajectory, IMU pose, and live UI NEVER freeze outdoors!
+        out_metrics.is_degenerate = true;
+    }
     const auto t_solve_1 = std::chrono::steady_clock::now();
 
     // Universal IMU-vs-Geometry Consistency Watchdog:

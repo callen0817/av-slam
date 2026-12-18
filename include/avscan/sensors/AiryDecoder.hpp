@@ -116,11 +116,12 @@ private:
 
     double last_azimuth_deg_{-1.0};
     uint64_t next_frame_id_{1};
+    uint32_t packets_in_current_sweep_{0};
     core::LidarFrame accumulating_frame_{};
 
     AiryEnvironmentMode env_mode_{AiryEnvironmentMode::INDOOR_SURVEY};
     double active_min_range_m_{kMinValidRangeMeters};
-    double active_max_range_m_{35.0};
+    double active_max_range_m_{60.0};
     uint16_t live_motor_rpm_{600};
     uint8_t live_return_mode_{0x04};
     bool has_live_difop_mode_{false};

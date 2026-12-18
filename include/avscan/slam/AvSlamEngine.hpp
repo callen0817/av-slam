@@ -43,7 +43,7 @@ struct AvSlamConfig {
     // Keyframe & visual settings
     double keyframe_translation_thresh_m{0.50};
     double keyframe_rotation_thresh_deg{22.0};
-    double map_horizon_radius_m{45.0};
+    double map_horizon_radius_m{75.0};
     bool enable_visual_fusion{false};
     bool enable_rgb_colorization{true};
     bool filter_dynamic_points_on_output{false};

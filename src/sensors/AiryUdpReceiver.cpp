@@ -392,6 +392,9 @@ void AiryUdpReceiver::receiveLoop() {
         if (s == kInvalidSock) return kInvalidSock;
         int reuse = 1;
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#ifdef SO_REUSEPORT
+        setsockopt(s, SOL_SOCKET, SO_REUSEPORT, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#endif
         int rcvbuf = 4 * 1024 * 1024;
         setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvbuf), sizeof(rcvbuf));
 
@@ -410,11 +413,25 @@ void AiryUdpReceiver::receiveLoop() {
         return s;
     };
 
+    auto closeAllSockets = [&](SockType& ms, SockType& ds, SockType& is) {
+#if defined(_WIN32)
+        if (ms != kInvalidSock) { closesocket(ms); ms = kInvalidSock; }
+        if (ds != kInvalidSock) { closesocket(ds); ds = kInvalidSock; }
+        if (is != kInvalidSock) { closesocket(is); is = kInvalidSock; }
+#else
+        if (ms != kInvalidSock) { close(ms); ms = kInvalidSock; }
+        if (ds != kInvalidSock) { close(ds); ds = kInvalidSock; }
+        if (is != kInvalidSock) { close(is); is = kInvalidSock; }
+#endif
+    };
+
     SockType msop_sock = openUdpSocket(config_.msop_port);
     SockType difop_sock = openUdpSocket(config_.difop_port);
     SockType imu_sock = openUdpSocket(config_.imu_port);
 
     uint8_t buf[2048]{};
+    auto last_rx_steady = std::chrono::steady_clock::now();
+    auto last_rebind_steady = last_rx_steady;
 
     while (running_.load()) {
         fd_set rfds;
@@ -424,8 +441,20 @@ void AiryUdpReceiver::receiveLoop() {
         if (difop_sock != kInvalidSock) { FD_SET(difop_sock, &rfds); if (difop_sock > max_fd) max_fd = difop_sock; }
         if (imu_sock != kInvalidSock) { FD_SET(imu_sock, &rfds); if (imu_sock > max_fd) max_fd = imu_sock; }
 
-        if (max_fd == 0) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const auto now_steady = std::chrono::steady_clock::now();
+        const double silent_sec = std::chrono::duration<double>(now_steady - last_rx_steady).count();
+        const double since_rebind_sec = std::chrono::duration<double>(now_steady - last_rebind_steady).count();
+        if (max_fd == 0 || (silent_sec > 3.5 && since_rebind_sec > 3.5)) {
+            // Auto-rebind UDP sockets if iOS/OS recycled network interfaces during save/background/sleep
+            closeAllSockets(msop_sock, difop_sock, imu_sock);
+            msop_sock = openUdpSocket(config_.msop_port);
+            difop_sock = openUdpSocket(config_.difop_port);
+            imu_sock = openUdpSocket(config_.imu_port);
+            last_rebind_steady = now_steady;
+            if (msop_sock == kInvalidSock && difop_sock == kInvalidSock && imu_sock == kInvalidSock) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                continue;
+            }
             continue;
         }
 
@@ -433,7 +462,15 @@ void AiryUdpReceiver::receiveLoop() {
         tv.tv_sec = 0;
         tv.tv_usec = 20000;  // 20 ms poll timeout
         int ready = select(static_cast<int>(max_fd + 1), &rfds, nullptr, nullptr, &tv);
-        if (ready <= 0) continue;
+        if (ready < 0) {
+            // Socket error (e.g. EBADF/ENETDOWN after iOS sleep/adapter reset) -> force immediate rebind
+            closeAllSockets(msop_sock, difop_sock, imu_sock);
+            last_rebind_steady = now_steady - std::chrono::seconds(10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
+        if (ready == 0) continue;
+        last_rx_steady = now_steady;
 
         double now_sec = std::chrono::duration<double>(
             std::chrono::system_clock::now().time_since_epoch()).count();

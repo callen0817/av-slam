@@ -82,35 +82,77 @@ static bool trackPointPyramidalLK(const std::vector<GrayImageLevel>& pyr0,
         const double sy = v0 / sc;
         if (sx < 3.0 || sy < 3.0 || sx > im0.w - 4.0 || sy > im0.h - 4.0) return false;
 
+        // Precompute zero-mean gain-normalized 5x5 template patch in im0 so LK is 100% invariant
+        // to drastic auto-exposure / bright-window / indoor-to-outdoor lighting changes!
+        double p0[25]{};
+        double m0 = 0.0;
+        for (int dy = -2, k = 0; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx, ++k) {
+                p0[k] = sampleGrayBilinear(im0.data, im0.w, im0.h, sx + dx, sy + dy);
+                m0 += p0[k];
+            }
+        }
+        m0 /= 25.0;
+        double var0 = 0.0;
+        for (int k = 0; k < 25; ++k) {
+            const double d = p0[k] - m0;
+            var0 += d * d;
+        }
+        const double s0 = std::sqrt(var0 / 25.0 + 16.0);
+        if (var0 < 25.0 * 4.0) return false;  // Flat/blown-out patch has no reliable texture
+        double n0[25]{};
+        for (int k = 0; k < 25; ++k) n0[k] = (p0[k] - m0) / s0;
+
+        double last_zncc = 0.0;
         for (int iter = 0; iter < 5; ++iter) {
-            double hxx = 0.0, hxy = 0.0, hyy = 0.0, bx = 0.0, by = 0.0;
+            double p1[25]{}, gx_arr[25]{}, gy_arr[25]{};
+            double m1 = 0.0;
             bool in_bounds = true;
-            for (int dy = -2; dy <= 2; ++dy) {
-                for (int dx = -2; dx <= 2; ++dx) {
+            for (int dy = -2, k = 0; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx, ++k) {
                     const double qx = u + dx;
                     const double qy = v + dy;
                     if (qx < 2.0 || qy < 2.0 || qx > im1.w - 3.0 || qy > im1.h - 3.0) {
                         in_bounds = false;
                         break;
                     }
-                    const double i0 = sampleGrayBilinear(im0.data, im0.w, im0.h, sx + dx, sy + dy);
-                    const double i1 = sampleGrayBilinear(im1.data, im1.w, im1.h, qx, qy);
-                    const double gx = 0.5 * (sampleGrayBilinear(im1.data, im1.w, im1.h, qx + 1.0, qy) -
-                                             sampleGrayBilinear(im1.data, im1.w, im1.h, qx - 1.0, qy));
-                    const double gy = 0.5 * (sampleGrayBilinear(im1.data, im1.w, im1.h, qx, qy + 1.0) -
-                                             sampleGrayBilinear(im1.data, im1.w, im1.h, qx, qy - 1.0));
-                    const double err = i1 - i0;
-                    hxx += gx * gx;
-                    hxy += gx * gy;
-                    hyy += gy * gy;
-                    bx += gx * err;
-                    by += gy * err;
+                    p1[k] = sampleGrayBilinear(im1.data, im1.w, im1.h, qx, qy);
+                    gx_arr[k] = 0.5 * (sampleGrayBilinear(im1.data, im1.w, im1.h, qx + 1.0, qy) -
+                                       sampleGrayBilinear(im1.data, im1.w, im1.h, qx - 1.0, qy));
+                    gy_arr[k] = 0.5 * (sampleGrayBilinear(im1.data, im1.w, im1.h, qx, qy + 1.0) -
+                                       sampleGrayBilinear(im1.data, im1.w, im1.h, qx, qy - 1.0));
+                    m1 += p1[k];
                 }
                 if (!in_bounds) break;
             }
             if (!in_bounds) return false;
+            m1 /= 25.0;
+            double var1 = 0.0;
+            for (int k = 0; k < 25; ++k) {
+                const double d = p1[k] - m1;
+                var1 += d * d;
+            }
+            if (var1 < 25.0 * 4.0) return false;  // Target patch washed out in bright glare/sunlight
+            const double s1 = std::sqrt(var1 / 25.0 + 16.0);
+            const double inv_s1 = 1.0 / s1;
+
+            double hxx = 0.0, hxy = 0.0, hyy = 0.0, bx = 0.0, by = 0.0;
+            double dot_zncc = 0.0;
+            for (int k = 0; k < 25; ++k) {
+                const double n1 = (p1[k] - m1) * inv_s1;
+                dot_zncc += n0[k] * n1;
+                const double gx = gx_arr[k] * inv_s1;
+                const double gy = gy_arr[k] * inv_s1;
+                const double err = n1 - n0[k];
+                hxx += gx * gx;
+                hxy += gx * gy;
+                hyy += gy * gy;
+                bx += gx * err;
+                by += gy * err;
+            }
+            last_zncc = dot_zncc / 25.0;
             const double det = hxx * hyy - hxy * hxy;
-            if (det < 1e-2) return false;
+            if (det < 1e-5) return false;
             const double step_u = -(hyy * bx - hxy * by) / det;
             const double step_v = -(-hxy * bx + hxx * by) / det;
             if (!std::isfinite(step_u) || !std::isfinite(step_v) ||
@@ -121,6 +163,7 @@ static bool trackPointPyramidalLK(const std::vector<GrayImageLevel>& pyr0,
             v += step_v;
             if (step_u * step_u + step_v * step_v < 0.005) break;
         }
+        if (lvl == 0 && last_zncc < 0.68) return false;
         if (lvl > 0) {
             u *= 2.0;
             v *= 2.0;

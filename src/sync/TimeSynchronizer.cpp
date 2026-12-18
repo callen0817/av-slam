@@ -44,8 +44,14 @@ void TimeSynchronizer::updateClockOffsetEstimate(double sensor_time_sec, double 
 bool TimeSynchronizer::pushImu(const core::ImuMeasurement& imu, double host_recv_time_sec) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (last_imu_timestamp_ > 0.0 && imu.timestamp_sec <= last_imu_timestamp_) {
-        diag_.non_monotonic_imu_drops++;
-        return false;
+        if ((last_imu_timestamp_ - imu.timestamp_sec) > 1.0) {
+            // Sensor clock rebooted or stepped backward (e.g. Airy reboot/PTP resync): auto-resync instead of permanent lockout!
+            imu_buffer_.clear();
+            offset_window_.clear();
+        } else {
+            diag_.non_monotonic_imu_drops++;
+            return false;
+        }
     }
     last_imu_timestamp_ = imu.timestamp_sec;
     updateClockOffsetEstimate(imu.timestamp_sec, host_recv_time_sec);
@@ -60,12 +66,18 @@ bool TimeSynchronizer::pushImu(const core::ImuMeasurement& imu, double host_recv
 
 bool TimeSynchronizer::pushLidarFrame(const core::LidarFrame& frame, double host_recv_time_sec) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (frame.points.empty() || frame.timestamp_end_sec < frame.timestamp_start_sec) {
+    if (frame.timestamp_end_sec < frame.timestamp_start_sec) {
         return false;
     }
     if (last_lidar_timestamp_ > 0.0 && frame.timestamp_start_sec < last_lidar_timestamp_) {
-        diag_.non_monotonic_lidar_drops++;
-        return false;
+        if ((last_lidar_timestamp_ - frame.timestamp_start_sec) > 1.0) {
+            // Sensor clock rebooted or stepped backward: auto-resync cleanly!
+            lidar_buffer_.clear();
+            offset_window_.clear();
+        } else {
+            diag_.non_monotonic_lidar_drops++;
+            return false;
+        }
     }
     last_lidar_timestamp_ = frame.timestamp_start_sec;
     updateClockOffsetEstimate(frame.timestamp_end_sec, host_recv_time_sec);
