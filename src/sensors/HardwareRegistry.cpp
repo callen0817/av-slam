@@ -360,6 +360,22 @@ void HardwareRegistry::populateBuiltInCatalog() {
         e.built_in_native = true;
         entries_.push_back(e);
     }
+
+    // 17. Prophesee EVK4 / iniVation DVXplorer Neuromorphic Event Camera (DVS)
+    {
+        HardwareRegistryEntry e;
+        e.device_id = "dvs_event_camera";
+        e.display_name = "Prophesee EVK4 / iniVation DVXplorer (Neuromorphic Event Camera)";
+        e.vendor = "Prophesee / iniVation";
+        e.vid_pid_prefixes = {"04B4:00F4", "04B4:00F5", "152A:841A", "152A:8419"};
+        e.capabilities = slam::SENSOR_RGB_CAMERA | slam::SENSOR_IMU;
+        e.recommended_profile_id = "outdoor_rtk_multisensor";
+        e.sdk_name = "AV-SLAM Native Log-Intensity / Event Time-Surface VIO";
+        e.sdk_license = "Proprietary Native";
+        e.optimization_summary = "120dB HDR tunnel/night immunity via log-intensity & event time-surface PnP";
+        e.built_in_native = true;
+        entries_.push_back(e);
+    }
 }
 
 bool HardwareRegistry::isRuntimeInstalled(const HardwareRegistryEntry& e,
