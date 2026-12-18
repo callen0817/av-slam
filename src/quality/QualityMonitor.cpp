@@ -28,14 +28,15 @@ ScanQualityReport QualityMonitor::evaluateFrameQuality(const core::SlamState& cu
         rep.scan_overlap_ratio = 0.0;
     }
 
-    bool poor_frame = (metrics.geometric_correspondences < 12) || (metrics.geometric_rmse_m > 0.35);
+    bool poor_frame = (metrics.geometric_correspondences < 6 && metrics.evaluated_features_count >= 50) ||
+                      (metrics.geometric_rmse_m > 0.45);
     if (poor_frame) {
         consecutive_poor_frames_++;
     } else {
         consecutive_poor_frames_ = 0;
     }
 
-    rep.tracking_lost = (consecutive_poor_frames_ >= 10) ||
+    rep.tracking_lost = (consecutive_poor_frames_ >= 30) ||
                         (current_state.status == core::TrackingStatus::LOST_RELOCALIZING);
 
     double rmse_score = std::clamp(1.0 - (metrics.geometric_rmse_m / 0.25), 0.0, 1.0);
