@@ -839,6 +839,9 @@ struct PnpObservation {
     math::Vec3d p_world{0.0, 0.0, 0.0};
     double u_obs{0.0};
     double v_obs{0.0};
+    double weight{1.0};                         // Stereo 1/z^2 inverse-variance or multi-cam confidence weight
+    bool has_rig_ray{false};                    // True for DreamVu/Vuze+/3xELP unified 360 multi-cam bearing rays
+    math::Vec3d rig_ray_obs{1.0, 0.0, 0.0};     // Unit bearing ray in rig FLU frame when has_rig_ray == true
 };
 
 // Clean-room 6-DOF Analytical Lie-Algebra se(3) Huber-IRLS Bearing-Ray PnP Optimizer
@@ -858,7 +861,9 @@ static bool solvePnpSe3Huber(const std::vector<PnpObservation>& obs,
     const double f_eff = 0.5 * (std::max(50.0, intr.fx) + std::max(50.0, intr.fy));
     std::vector<math::Vec3d> obs_rays(obs.size());
     for (size_t i = 0; i < obs.size(); ++i) {
-        obs_rays[i] = intr.unprojectToFluRay(obs[i].u_obs, obs[i].v_obs);
+        obs_rays[i] = obs[i].has_rig_ray
+            ? obs[i].rig_ray_obs.normalized()
+            : intr.unprojectToFluRay(obs[i].u_obs, obs[i].v_obs);
     }
 
     math::SE3d T_bw = io_T_wb.inverse();
@@ -882,14 +887,15 @@ static bool solvePnpSe3Huber(const std::vector<PnpObservation>& obs,
                 const math::Vec3d pb = T_bw.transform(obs[i].p_world);
                 const double d = pb.norm();
                 if (d <= 0.15) continue;
-                if (intr.lens_model == core::LensModel::PINHOLE_RADTAN && pb.x <= 0.12) continue;
+                if (!obs[i].has_rig_ray && intr.lens_model == core::LensModel::PINHOLE_RADTAN && pb.x <= 0.12) continue;
 
                 const math::Vec3d u = pb * (1.0 / d);
                 const math::Vec3d r_vec = (u - obs_rays[i]) * f_eff;
                 const double e = r_vec.norm();
                 if (e > 90.0) continue;
 
-                const double w = (e <= huber_delta) ? 1.0 : (huber_delta / e);
+                const double w_huber = (e <= huber_delta) ? 1.0 : (huber_delta / e);
+                const double w = std::max(0.05, obs[i].weight) * w_huber;
                 total_cost += w * r_vec.squaredNorm();
                 valid_cnt++;
 
@@ -1165,11 +1171,23 @@ static bool estimateRgbdMetricDeltaPnp(const core::RgbFrame& prev_rgb,
                 }
             }
             if (dn < 5) continue;
-            std::nth_element(dvals, dvals + dn / 2, dvals + dn);
+            std::sort(dvals, dvals + dn);
             const double z_m = static_cast<double>(dvals[dn / 2]);
+            // Reject stereo depth flying pixels / edge discontinuities (336L / RealSense / OAK-D best practice)
+            const double z_spread = static_cast<double>(dvals[dn - 1] - dvals[0]);
+            if (z_spread > std::max(0.18, 0.10 * z_m)) continue;
 
+            // Quadratic stereo depth inverse-variance weighting (sigma_z ~ z^2 / (f*B)):
+            // crisp 0.5-2.0m stereo features dominate over noisy 3.5-4.8m background depth!
+            const double w_depth = 1.0 / (1.0 + 0.35 * z_m * z_m);
             const math::Vec3d p_prev = ray0 * (z_m / ray0.x);
-            obs.push_back({i, p_prev, tr.u1, tr.v1});
+            PnpObservation po;
+            po.lm_idx = i;
+            po.p_world = p_prev;
+            po.u_obs = tr.u1;
+            po.v_obs = tr.v1;
+            po.weight = w_depth;
+            obs.push_back(po);
         }
         if (obs.size() < 14) return false;
 
@@ -2308,6 +2326,52 @@ bool SensorAgnosticSlamEngine::runMonocularDirectStep(const core::RgbFrame& rgb,
                 }
             }
 
+            // DreamVu / Vuze+ / 3xELP Unified 360-deg Multi-Camera Bearing-Ray PnP:
+            // Also re-project landmarks with 7x7 patches into all active auxiliary cameras and fuse
+            // their rig-frame bearing rays directly into the same 6-DOF Huber-PnP solve (opposite-hemisphere lock!).
+            if (!extra_rgbs.empty() && !mono_landmarks_.empty()) {
+                math::Mat3d R_flu_opt = math::Mat3d::Zero();
+                R_flu_opt(0, 2) = 1.0; R_flu_opt(1, 0) = -1.0; R_flu_opt(2, 1) = -1.0;
+                const math::SE3d T_flu_opt(math::SO3d(R_flu_opt), math::Vec3d(0.0, 0.0, 0.0));
+                size_t extra_obs_added = 0;
+                for (const auto& ec : extra_rgbs) {
+                    if (extra_obs_added >= 40) break;
+                    const int ew = ec.frame.intrinsics.width;
+                    const int eh = ec.frame.intrinsics.height;
+                    if (ew < 64 || eh < 48 || ec.frame.gray_bytes.size() < static_cast<size_t>(ew * eh)) continue;
+                    std::vector<uint8_t> eg_ds;
+                    int ew_ds = ew, eh_ds = eh, eds = 1;
+                    downsampleGrayForTracking(ec.frame.gray_bytes, ew, eh, 320, eg_ds, ew_ds, eh_ds, eds);
+                    GrayImageLevel elvl{ew_ds, eh_ds, std::move(eg_ds)};
+                    const double inv_eds = 1.0 / static_cast<double>(eds);
+                    const double eds_d = static_cast<double>(eds);
+                    const math::SE3d T_camflu_rig = T_flu_opt * ec.T_cam_lidar;
+                    const math::SO3d R_rig_camflu = T_camflu_rig.so3.inverse();
+                    for (size_t i = 0; i < mono_landmarks_.size() && extra_obs_added < 40; ++i) {
+                        const auto& lm = mono_landmarks_[i];
+                        if (!lm.has_patch || lm.obs_count < 2) continue;
+                        const math::Vec3d p_cam = T_camflu_rig.transform(T_bw_pred.transform(lm.pos_world));
+                        double pu_e = 0.0, pv_e = 0.0;
+                        if (!ec.frame.intrinsics.projectFluPoint(p_cam, pu_e, pv_e, true) ||
+                            !ec.frame.intrinsics.isInsideValidMask(pu_e, pv_e, 8.0)) continue;
+                        double mu = 0.0, mv = 0.0;
+                        if (matchLocalMapPatch7x7(elvl, lm.patch_7x7, pu_e * inv_eds, pv_e * inv_eds, 8, 0.78, mu, mv)) {
+                            const math::Vec3d ray_cam = ec.frame.intrinsics.unprojectToFluRay(mu * eds_d, mv * eds_d);
+                            PnpObservation po;
+                            po.lm_idx = i;
+                            po.p_world = lm.pos_world;
+                            po.u_obs = mu * eds_d;
+                            po.v_obs = mv * eds_d;
+                            po.weight = 0.85;
+                            po.has_rig_ray = true;
+                            po.rig_ray_obs = (R_rig_camflu * ray_cam).normalized();
+                            obs.push_back(po);
+                            extra_obs_added++;
+                        }
+                    }
+                }
+            }
+
             std::vector<bool> inliers;
             size_t inl_cnt = 0;
             double mean_err = 1e9;
@@ -3166,42 +3230,80 @@ bool SensorAgnosticSlamEngine::processUniversalBundle(const UniversalSensorBundl
                 }
             }
 
-            // Multi-Camera Colorization: colorize any points outside the primary camera's FOV
-            // using auxiliary cameras in bundle.extra_rgb_frames (360-deg multi-cam coverage!)
+            // iSTAR-style Multi-Camera Z-Buffered & Best-Angle LiDAR Colorization:
+            // 1. Per-camera coarse Z-buffer rejects occluded background points (chairs/doorframes never paint onto walls behind!)
+            // 2. Best-angle selection picks the camera where each point lands closest to optical center (minimum fisheye distortion!)
             if (!bundle.extra_rgb_frames.empty() && out_body_frame.points.size() == out_world_frame.points.size()) {
+                const size_t n_pts = out_body_frame.points.size();
                 const math::SE3d T_lidar_body = core_engine_.sensorRigConfig().T_imu_lidar.inverse();
+                // Track each point's best normalized optical-center radius (lower = crisper/less distorted!)
+                std::vector<float> best_center_r(n_pts, 1.0f);
+                for (size_t i = 0; i < n_pts; ++i) {
+                    if (out_world_frame.points[i].colorized) best_center_r[i] = 0.72f;
+                }
                 for (const auto& ex_cam : bundle.extra_rgb_frames) {
                     const auto& rgb = ex_cam.frame;
                     const int cw = rgb.intrinsics.width;
                     const int ch = rgb.intrinsics.height;
-                    if (cw <= 0 || ch <= 0 || rgb.rgb_bytes.size() < static_cast<size_t>(cw * ch * 3)) continue;
+                    if (cw <= 16 || ch <= 16 || rgb.rgb_bytes.size() < static_cast<size_t>(cw * ch * 3)) continue;
                     const math::SE3d T_cam_body = ex_cam.T_cam_lidar * T_lidar_body;
-                    for (size_t i = 0; i < out_body_frame.points.size(); ++i) {
-                        if (out_world_frame.points[i].colorized) continue;
+                    const double mcx = (rgb.intrinsics.valid_circle_cx > 1.0) ? rgb.intrinsics.valid_circle_cx : rgb.intrinsics.cx;
+                    const double mcy = (rgb.intrinsics.valid_circle_cy > 1.0) ? rgb.intrinsics.valid_circle_cy : rgb.intrinsics.cy;
+                    const double max_r = (rgb.intrinsics.valid_circle_radius_px > 10.0)
+                        ? rgb.intrinsics.valid_circle_radius_px
+                        : (0.5 * std::hypot(static_cast<double>(cw), static_cast<double>(ch)));
+
+                    // Pass 1: Build coarse Z-buffer (cw/4 x ch/4) for occlusion culling
+                    const int zbw = std::max(1, cw / 4);
+                    const int zbh = std::max(1, ch / 4);
+                    std::vector<float> zbuf(static_cast<size_t>(zbw * zbh), 1e6f);
+                    struct ProjHit { uint32_t pt_idx; int u; int v; float rng; float r_norm; };
+                    std::vector<ProjHit> hits;
+                    hits.reserve(n_pts / 2);
+
+                    for (size_t i = 0; i < n_pts; ++i) {
                         const auto& pb = out_body_frame.points[i];
-                        math::Vec3d pc = T_cam_body.transform(math::Vec3d(pb.x, pb.y, pb.z));
+                        const math::Vec3d pc = T_cam_body.transform(math::Vec3d(pb.x, pb.y, pb.z));
                         const double rng = pc.norm();
-                        if (rng < 0.25 || rng > 25.0) continue;
+                        if (rng < 0.25 || rng > 35.0) continue;
                         double u_f = -1.0, v_f = -1.0;
                         if (rgb.intrinsics.lens_model == core::LensModel::FISHEYE_EQUIDISTANT) {
                             const math::Vec3d p_flu(pc.z, -pc.x, -pc.y);
                             if (!rgb.intrinsics.projectFluPoint(p_flu, u_f, v_f, true)) continue;
                             if (!rgb.intrinsics.isInsideValidMask(u_f, v_f, 5.0)) continue;
                         } else {
-                            if (pc.z < 0.25 || pc.z > 25.0) continue;
+                            if (pc.z < 0.25 || pc.z > 35.0) continue;
                             math::Vec2d uv = rgb.intrinsics.project(pc, true);
                             u_f = uv.x;
                             v_f = uv.y;
                             if (!rgb.intrinsics.isInsideValidMask(u_f, v_f, 4.0)) continue;
                         }
-                        int u = static_cast<int>(std::round(u_f));
-                        int v = static_cast<int>(std::round(v_f));
+                        const int u = static_cast<int>(std::round(u_f));
+                        const int v = static_cast<int>(std::round(v_f));
                         if (u < 2 || v < 2 || u >= cw - 2 || v >= ch - 2) continue;
-                        size_t ridx = static_cast<size_t>((v * cw + u) * 3);
+                        const int zu = std::clamp(u / 4, 0, zbw - 1);
+                        const int zv = std::clamp(v / 4, 0, zbh - 1);
+                        const size_t zidx = static_cast<size_t>(zv * zbw + zu);
+                        const float frng = static_cast<float>(rng);
+                        if (frng < zbuf[zidx]) zbuf[zidx] = frng;
+                        const float rn = static_cast<float>(std::clamp(std::hypot(u_f - mcx, v_f - mcy) / max_r, 0.0, 1.0));
+                        hits.push_back({static_cast<uint32_t>(i), u, v, frng, rn});
+                    }
+
+                    // Pass 2: Colorize visible (non-occluded) points when uncolorized OR strictly closer to optical center
+                    for (const auto& h : hits) {
+                        const int zu = std::clamp(h.u / 4, 0, zbw - 1);
+                        const int zv = std::clamp(h.v / 4, 0, zbh - 1);
+                        const float zmin = zbuf[static_cast<size_t>(zv * zbw + zu)];
+                        if (h.rng > zmin + 0.22f) continue;  // Occluded behind foreground object!
+                        const size_t i = static_cast<size_t>(h.pt_idx);
+                        if (out_world_frame.points[i].colorized && h.r_norm >= best_center_r[i] - 0.12f) continue;
+                        const size_t ridx = static_cast<size_t>((h.v * cw + h.u) * 3);
                         out_body_frame.points[i].r = out_world_frame.points[i].r = rgb.rgb_bytes[ridx + 0];
                         out_body_frame.points[i].g = out_world_frame.points[i].g = rgb.rgb_bytes[ridx + 1];
                         out_body_frame.points[i].b = out_world_frame.points[i].b = rgb.rgb_bytes[ridx + 2];
                         out_body_frame.points[i].colorized = out_world_frame.points[i].colorized = true;
+                        best_center_r[i] = h.r_norm;
                     }
                 }
             }

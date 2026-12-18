@@ -263,6 +263,103 @@ void HardwareRegistry::populateBuiltInCatalog() {
         e.built_in_native = true;
         entries_.push_back(e);
     }
+
+    // 11. Luxonis OAK-D / OAK-D Pro / OAK-D W (Global-Shutter Stereo + BNO086 IMU)
+    {
+        HardwareRegistryEntry e;
+        e.device_id = "luxonis_oak_d";
+        e.display_name = "Luxonis OAK-D / OAK-D Pro (75mm Global-Shutter Stereo + IMU)";
+        e.vendor = "Luxonis";
+        e.vid_pid_prefixes = {"03E7:2485", "03E7:F63B", "03E7:"};
+        e.capabilities = slam::SENSOR_DEPTH_CAMERA | slam::SENSOR_RGB_CAMERA | slam::SENSOR_IMU;
+        e.recommended_profile_id = "luxonis_oak_d_stereo";
+        e.sdk_name = "AV-SLAM Native Stereo-Inertial + DepthAI";
+        e.sdk_license = "MIT / Proprietary Native";
+        e.optimization_summary = "Global-shutter stereo depth (1/z^2 weighted PnP) + VIO low-blur exposure";
+        e.built_in_native = true;
+        entries_.push_back(e);
+    }
+
+    // 12. FLIR Bumblebee X / XB3 (Industrial Global-Shutter Stereo)
+    {
+        HardwareRegistryEntry e;
+        e.device_id = "flir_bumblebee_stereo";
+        e.display_name = "Teledyne FLIR Bumblebee X / XB3 (Global-Shutter Stereo)";
+        e.vendor = "Teledyne FLIR";
+        e.vid_pid_prefixes = {"1E10:4000", "1E10:3300"};
+        e.ethernet_hint = "GigE:FLIR";
+        e.capabilities = slam::SENSOR_DEPTH_CAMERA | slam::SENSOR_RGB_CAMERA;
+        e.recommended_profile_id = "flir_bumblebee_stereo";
+        e.sdk_name = "AV-SLAM Native Stereo + Spinnaker";
+        e.sdk_license = "Proprietary Native";
+        e.optimization_summary = "Long-baseline (120-240mm) global-shutter metric stereo with 1/z^2 PnP";
+        e.built_in_native = true;
+        entries_.push_back(e);
+    }
+
+    // 13. FLIR Ladybug5+ / Ladybug6 (6-Lens 360-deg Spherical Rig)
+    {
+        HardwareRegistryEntry e;
+        e.device_id = "flir_ladybug_360";
+        e.display_name = "Teledyne FLIR Ladybug5+ / Ladybug6 (6-Cam 360° Spherical)";
+        e.vendor = "Teledyne FLIR";
+        e.vid_pid_prefixes = {"1E10:3800", "1E10:3900", "1E10:"};
+        e.capabilities = slam::SENSOR_RGB_CAMERA;
+        e.recommended_profile_id = "flir_ladybug_360";
+        e.sdk_name = "AV-SLAM Native 360° Finite-Radius Stitcher + Multi-Cam PnP";
+        e.sdk_license = "Proprietary Native";
+        e.optimization_summary = "6-lens parallax-free finite-radius 360° stitching & Z-buffered LiDAR colorization";
+        e.built_in_native = true;
+        entries_.push_back(e);
+    }
+
+    // 14. DreamVu PAL / Alia 360 / Alia 360 3D (Omnidirectional 360 Stereo)
+    {
+        HardwareRegistryEntry e;
+        e.device_id = "dreamvu_alia_360";
+        e.display_name = "DreamVu PAL / Alia 360 / Alia 360 3D (360° Omni Stereo)";
+        e.vendor = "DreamVu";
+        e.vid_pid_prefixes = {"2560:", "2E95:"};
+        e.capabilities = slam::SENSOR_DEPTH_CAMERA | slam::SENSOR_RGB_CAMERA | slam::SENSOR_IMU;
+        e.recommended_profile_id = "dreamvu_alia_360";
+        e.sdk_name = "AV-SLAM Native 360° Omni-Stereo + Unified Bearing-Ray PnP";
+        e.sdk_license = "Proprietary Native";
+        e.optimization_summary = "360°x110° omnidirectional stereo depth + zero-blind-spot spherical SLAM";
+        e.built_in_native = true;
+        entries_.push_back(e);
+    }
+
+    // 15. NCTech iSTAR (4-Lens 360 HDR LiDAR Colorization Rig)
+    {
+        HardwareRegistryEntry e;
+        e.device_id = "nctech_istar_360";
+        e.display_name = "NCTech iSTAR (4-Lens 360° HDR LiDAR Colorizer)";
+        e.vendor = "NCTech";
+        e.ethernet_hint = "192.168.10.1";
+        e.capabilities = slam::SENSOR_RGB_CAMERA;
+        e.recommended_profile_id = "nctech_istar_360";
+        e.sdk_name = "AV-SLAM Native 360° Gain-Equalized Z-Buffer Colorizer";
+        e.sdk_license = "Proprietary Native";
+        e.optimization_summary = "4-lens HDR 360° panos + occlusion-culled best-angle LiDAR colorization";
+        e.built_in_native = true;
+        entries_.push_back(e);
+    }
+
+    // 16. Vuze+ (8-Lens 360 Stereoscopic Rig)
+    {
+        HardwareRegistryEntry e;
+        e.device_id = "vuze_plus_360";
+        e.display_name = "Humaneyes Vuze+ (8-Lens 360° 3D Stereoscopic)";
+        e.vendor = "Humaneyes";
+        e.vid_pid_prefixes = {"2C7E:"};
+        e.capabilities = slam::SENSOR_RGB_CAMERA | slam::SENSOR_DEPTH_CAMERA;
+        e.recommended_profile_id = "vuze_plus_360";
+        e.sdk_name = "AV-SLAM Native 8-Lens 360° Stereo + Bearing-Ray PnP";
+        e.sdk_license = "Proprietary Native";
+        e.optimization_summary = "4 stereo pairs around 360° for full-sphere bearing-ray PnP & 360° panos";
+        e.built_in_native = true;
+        entries_.push_back(e);
+    }
 }
 
 bool HardwareRegistry::isRuntimeInstalled(const HardwareRegistryEntry& e,

@@ -436,12 +436,15 @@ bool AvSpatialBundleExporter::stitchEquirectangularPanoFromCameras(
     const std::vector<PanoCameraView>& cameras,
     uint32_t width,
     uint32_t height,
-    double* out_coverage_ratio) {
+    double* out_coverage_ratio,
+    double stitch_sphere_radius_m) {
     if (width < 32 || height < 16 || cameras.empty()) return false;
 
     struct ValidView {
         const core::RgbFrame* rgb{nullptr};
         math::SO3d R_cam_rig{};
+        math::Vec3d t_rig_cam{0.0, 0.0, 0.0};
+        double gain{1.0};
         int cw{0}, ch{0};
         double mcx{0.0}, mcy{0.0}, mr{0.0};
     };
@@ -455,6 +458,7 @@ bool AvSpatialBundleExporter::stitchEquirectangularPanoFromCameras(
         ValidView vv;
         vv.rgb = c.rgb;
         vv.R_cam_rig = c.R_cam_rig;
+        vv.t_rig_cam = c.t_rig_cam;
         vv.cw = cw;
         vv.ch = ch;
         vv.mcx = (c.rgb->intrinsics.valid_circle_cx > 1.0) ? c.rgb->intrinsics.valid_circle_cx : c.rgb->intrinsics.cx;
@@ -464,9 +468,57 @@ bool AvSpatialBundleExporter::stitchEquirectangularPanoFromCameras(
     }
     if (views.empty()) return false;
 
+    const double R_sphere = std::clamp(stitch_sphere_radius_m, 0.8, 50.0);
+    constexpr double kPi = 3.14159265358979323846;
+
+    // iSTAR-style Per-Camera Overlap Gain Equalization:
+    // Estimate each secondary camera's exposure ratio relative to Camera 0 across shared rays
+    // so independent auto-exposure across 3+ ELP cameras never creates bright/dark vertical seam bands!
+    if (views.size() >= 2) {
+        constexpr int kGainRays = 1800;
+        const double golden = kPi * (3.0 - std::sqrt(5.0));
+        std::vector<double> sum_ref(views.size(), 0.0);
+        std::vector<double> sum_cur(views.size(), 0.0);
+        std::vector<size_t> cnt_ov(views.size(), 0);
+        auto sampleLuma = [](const ValidView& vv, double pu, double pv) -> double {
+            const int x0 = std::clamp(static_cast<int>(std::floor(pu)), 0, vv.cw - 1);
+            const int y0 = std::clamp(static_cast<int>(std::floor(pv)), 0, vv.ch - 1);
+            const size_t idx = static_cast<size_t>(y0 * vv.cw + x0) * 3;
+            const auto& b = vv.rgb->rgb_bytes;
+            return 0.299 * b[idx] + 0.587 * b[idx + 1] + 0.114 * b[idx + 2];
+        };
+        for (int i = 0; i < kGainRays; ++i) {
+            const double z = 1.0 - (2.0 * (i + 0.5)) / static_cast<double>(kGainRays);
+            const double r = std::sqrt(std::max(0.0, 1.0 - z * z));
+            const double th = golden * i;
+            const math::Vec3d P_rig(r * std::cos(th) * R_sphere, r * std::sin(th) * R_sphere, z * R_sphere);
+            double u0 = 0.0, v0 = 0.0;
+            const math::Vec3d ray0 = views[0].R_cam_rig * (P_rig - views[0].t_rig_cam);
+            if (!views[0].rgb->intrinsics.projectFluPoint(ray0, u0, v0, true) ||
+                !views[0].rgb->intrinsics.isInsideValidMask(u0, v0, 8.0)) continue;
+            const double l0 = sampleLuma(views[0], u0, v0);
+            if (l0 < 15.0 || l0 > 240.0) continue;
+            for (size_t k = 1; k < views.size(); ++k) {
+                double uk = 0.0, vk = 0.0;
+                const math::Vec3d rayk = views[k].R_cam_rig * (P_rig - views[k].t_rig_cam);
+                if (!views[k].rgb->intrinsics.projectFluPoint(rayk, uk, vk, true) ||
+                    !views[k].rgb->intrinsics.isInsideValidMask(uk, vk, 8.0)) continue;
+                const double lk = sampleLuma(views[k], uk, vk);
+                if (lk < 15.0 || lk > 240.0) continue;
+                sum_ref[k] += l0;
+                sum_cur[k] += lk;
+                cnt_ov[k]++;
+            }
+        }
+        for (size_t k = 1; k < views.size(); ++k) {
+            if (cnt_ov[k] >= 25 && sum_cur[k] > 1.0) {
+                views[k].gain = std::clamp(sum_ref[k] / sum_cur[k], 0.72, 1.40);
+            }
+        }
+    }
+
     const size_t n_px = static_cast<size_t>(width) * height;
     std::vector<uint8_t> rgb(n_px * 3, 0);
-    constexpr double kPi = 3.14159265358979323846;
     size_t covered = 0;
 
     for (uint32_t y = 0; y < height; ++y) {
@@ -482,11 +534,14 @@ bool AvSpatialBundleExporter::stitchEquirectangularPanoFromCameras(
         for (uint32_t x = 0; x < width; ++x) {
             const double u_norm = (static_cast<double>(x) + 0.5) / static_cast<double>(width);
             const double az = (0.5 - u_norm) * (2.0 * kPi);
-            const math::Vec3d ray_rig(cos_el * std::cos(az), cos_el * std::sin(az), sin_el);
+            const math::Vec3d P_rig(cos_el * std::cos(az) * R_sphere,
+                                    cos_el * std::sin(az) * R_sphere,
+                                    sin_el * R_sphere);
 
             double sum_r = 0.0, sum_g = 0.0, sum_b = 0.0, sum_w = 0.0;
             for (const auto& vv : views) {
-                const math::Vec3d ray_cam = vv.R_cam_rig * ray_rig;
+                // Ladybug-style finite-radius parallax compensation using each lens's exact 3D offset
+                const math::Vec3d ray_cam = vv.R_cam_rig * (P_rig - vv.t_rig_cam);
                 double pu = 0.0, pv = 0.0;
                 if (!vv.rgb->intrinsics.projectFluPoint(ray_cam, pu, pv, true)) continue;
                 if (!vv.rgb->intrinsics.isInsideValidMask(pu, pv, 3.0)) continue;
@@ -507,7 +562,7 @@ bool AvSpatialBundleExporter::stitchEquirectangularPanoFromCameras(
                     w = e2 * e2;
                 }
 
-                // Bilinear RGB sample
+                // Bilinear RGB sample with overlap gain equalization
                 const int x0 = std::clamp(static_cast<int>(std::floor(pu)), 0, vv.cw - 2);
                 const int y0 = std::clamp(static_cast<int>(std::floor(pv)), 0, vv.ch - 2);
                 const double fx = std::clamp(pu - x0, 0.0, 1.0);
@@ -521,9 +576,9 @@ bool AvSpatialBundleExporter::stitchEquirectangularPanoFromCameras(
                 const double w10 = fx * (1.0 - fy);
                 const double w01 = (1.0 - fx) * fy;
                 const double w11 = fx * fy;
-                const double sr = w00 * b[i00] + w10 * b[i10] + w01 * b[i01] + w11 * b[i11];
-                const double sg = w00 * b[i00 + 1] + w10 * b[i10 + 1] + w01 * b[i01 + 1] + w11 * b[i11 + 1];
-                const double sb = w00 * b[i00 + 2] + w10 * b[i10 + 2] + w01 * b[i01 + 2] + w11 * b[i11 + 2];
+                const double sr = std::min(255.0, (w00 * b[i00] + w10 * b[i10] + w01 * b[i01] + w11 * b[i11]) * vv.gain);
+                const double sg = std::min(255.0, (w00 * b[i00 + 1] + w10 * b[i10 + 1] + w01 * b[i01 + 1] + w11 * b[i11 + 1]) * vv.gain);
+                const double sb = std::min(255.0, (w00 * b[i00 + 2] + w10 * b[i10 + 2] + w01 * b[i01 + 2] + w11 * b[i11 + 2]) * vv.gain);
 
                 sum_r += w * sr;
                 sum_g += w * sg;

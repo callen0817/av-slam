@@ -97,6 +97,9 @@ public:
         const core::RgbFrame* rgb{nullptr};
         // Maps rig-body FLU ray (+X fwd, +Y left, +Z up) -> this camera's local FLU frame
         math::SO3d R_cam_rig{};
+        // Physical camera optical-center offset in rig FLU frame (meters) for Ladybug-style
+        // finite-radius parallax compensation (eliminates close-range indoor seam ghosting!)
+        math::Vec3d t_rig_cam{0.0, 0.0, 0.0};
     };
 
     static bool stitchEquirectangularPanoFromCameras(
@@ -104,7 +107,8 @@ public:
         const std::vector<PanoCameraView>& cameras,
         uint32_t width = 2048,
         uint32_t height = 1024,
-        double* out_coverage_ratio = nullptr);
+        double* out_coverage_ratio = nullptr,
+        double stitch_sphere_radius_m = 3.0);
 };
 
 } // namespace export_bundle
